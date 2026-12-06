@@ -28,6 +28,8 @@ def main():
         help="Opt in to native agy CLI dispatch (--mode plan --sandbox) for approved bindings",
     )
     serve.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
+    serve.add_argument("--codex-bin", default=None, help="Explicit path to codex executable")
+    serve.add_argument("--claude-bin", default=None, help="Explicit path to claude executable")
     serve.add_argument("--native-timeout", type=int, default=120)
     tray = commands.add_parser("tray", help="Run Windows system tray host for the board service")
     tray.add_argument("--config", type=Path, required=True)
@@ -37,9 +39,11 @@ def main():
     tray.add_argument(
         "--enable-native-dispatch",
         action="store_true",
-        help="Opt in to native agy CLI dispatch (--mode plan --sandbox) for approved bindings",
+        help="Opt in to native CLI dispatch (plan/read-only sandbox) for approved bindings",
     )
     tray.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
+    tray.add_argument("--codex-bin", default=None, help="Explicit path to codex executable")
+    tray.add_argument("--claude-bin", default=None, help="Explicit path to claude executable")
     tray.add_argument("--native-timeout", type=int, default=120)
     commands.add_parser(
         "mcp", help="Run stdio MCP bridge using AGENT_BOARD_URL and AGENT_BOARD_TOKEN"
@@ -175,10 +179,13 @@ def main():
             board = Board(args.db, config, ownership=ownership)
             make_server(board, args.host, args.port, bound_server=server)
             if args.enable_native_dispatch:
-                from .antigravity import NativeAntigravityAdapter
+                from .providers import MultiProviderAdapter
 
-                adapter = NativeAntigravityAdapter(
-                    binary=args.agy_bin, timeout=args.native_timeout
+                adapter = MultiProviderAdapter(
+                    agy_bin=args.agy_bin,
+                    codex_bin=args.codex_bin,
+                    claude_bin=args.claude_bin,
+                    timeout=args.native_timeout,
                 )
                 worker = DeliveryWorker(board.deliveries, adapter, ownership=ownership)
             else:

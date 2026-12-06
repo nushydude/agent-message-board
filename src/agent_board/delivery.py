@@ -209,7 +209,9 @@ class DeliveryQueue:
             if project["grants"].get(args["actor"]) != "agent":
                 raise BoardError("target is not an assigned agent", 403)
             if tool == "approve_delivery_binding":
-                if args["provider"] != "antigravity":
+                from .providers import SUPPORTED_PROVIDERS
+
+                if args["provider"] not in SUPPORTED_PROVIDERS:
                     raise BoardError("unsupported provider", 409)
                 if args["closed"] is not True or args["board_managed"] is not True:
                     raise BoardError("only closed board-managed sessions allowed", 409)
@@ -429,7 +431,9 @@ class DeliveryWorker:
                 workspace = Path(target["workspace"])
                 if not workspace.is_dir() or str(workspace.resolve()) != target["workspace"]:
                     raise DispatchRejected("workspace_changed")
-                if target["provider"] != "antigravity":
+                from .providers import SUPPORTED_PROVIDERS
+
+                if target["provider"] not in SUPPORTED_PROVIDERS:
                     raise DispatchRejected("unsupported_provider")
                 message = board.message(db, job["message_id"])
                 try:

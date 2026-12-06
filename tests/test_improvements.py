@@ -656,6 +656,130 @@ def test_tray_prune_in_use_and_toggle_native(tmp_path, monkeypatch):
         ctrl.stop()
 
 
+def test_multi_provider_codex_and_claude_adapters(tmp_path):
+    import sys
+
+    from agent_board.providers import MultiProviderAdapter
+
+    board = make_board(tmp_path)
+
+    # Register & approve Codex and Claude bindings.
+    s_codex = board.call(
+        "codex",
+        "register_session",
+        {"project": "pilot", "provider": "codex", "native_session_id": "codex-sess-1"},
+    )
+    b_codex = board.call(
+        "owner",
+        "approve_delivery_binding",
+        {
+            "project": "pilot",
+            "actor": "codex",
+            "provider": "codex",
+            "session_id": s_codex["id"],
+            "workspace": str(tmp_path.resolve()),
+            "native_project_id": "pilot-proj",
+            "closed": True,
+            "board_managed": True,
+        },
+    )
+    s_claude = board.call(
+        "hermes",
+        "register_session",
+        {"project": "pilot", "provider": "claude", "native_session_id": "claude-sess-1"},
+    )
+    b_claude = board.call(
+        "owner",
+        "approve_delivery_binding",
+        {
+            "project": "pilot",
+            "actor": "hermes",
+            "provider": "claude",
+            "session_id": s_claude["id"],
+            "workspace": str(tmp_path.resolve()),
+            "native_project_id": "pilot-proj",
+            "closed": True,
+            "board_managed": True,
+        },
+    )
+
+    obs_codex = tmp_path / "obs_codex.json"
+    py_codex = tmp_path / "fake_codex.py"
+    py_codex.write_text(
+        "import json, sys\n"
+        f"open({str(obs_codex)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+        "print(json.dumps({'type': 'turn.started'}))\n"
+        "c = {'summary': 'Codex checked status', 'owner_follow_up': None, 'new_job': None}\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'text': json.dumps(c)}}))\n",
+        encoding="utf-8",
+    )
+    cmd_codex = tmp_path / "fake_codex.cmd"
+    cmd_codex.write_text(f'@echo off\r\n"{sys.executable}" -I "{py_codex}" %*\r\n', encoding="utf-8")
+
+    obs_claude = tmp_path / "obs_claude.json"
+    py_claude = tmp_path / "fake_claude.py"
+    py_claude.write_text(
+        "import json, sys\n"
+        f"open({str(obs_claude)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+        "c = {'summary': 'Claude reviewed plan', 'owner_follow_up': 'Merge PR', 'new_job': None}\n"
+        "print(json.dumps({'structured_output': c}))\n",
+        encoding="utf-8",
+    )
+    cmd_claude = tmp_path / "fake_claude.cmd"
+    cmd_claude.write_text(
+        f'@echo off\r\n"{sys.executable}" -I "{py_claude}" %*\r\n', encoding="utf-8"
+    )
+
+    m1 = post(board, recipient="codex", body="Check codex status", idempotency_key="mp-1")
+    m2 = post(board, recipient="hermes", body="Check claude plan", idempotency_key="mp-2")
+    board.call(
+        "owner",
+        "enqueue_delivery",
+        {
+            "project": "pilot",
+            "actor": "codex",
+            "provider": "codex",
+            "binding_id": b_codex["id"],
+            "message_id": m1["id"],
+        },
+    )
+    board.call(
+        "owner",
+        "enqueue_delivery",
+        {
+            "project": "pilot",
+            "actor": "hermes",
+            "provider": "claude",
+            "binding_id": b_claude["id"],
+            "message_id": m2["id"],
+        },
+    )
+
+    adapter = MultiProviderAdapter(
+        codex_bin=str(cmd_codex), claude_bin=str(cmd_claude), timeout=15
+    )
+    worker = DeliveryWorker(board.deliveries, adapter)
+    worker.start()
+    worker.stop(drain=True)
+
+    jobs = {j["message_id"]: j for j in board.call("owner", "list_deliveries", {"project": "pilot"})}
+    assert jobs[m1["id"]]["state"] == "completed"
+    assert jobs[m1["id"]]["completion"]["summary"] == "Codex checked status"
+    assert jobs[m2["id"]]["state"] == "completed"
+    assert jobs[m2["id"]]["completion"]["summary"] == "Claude reviewed plan"
+
+    c_argv = json.loads(obs_codex.read_text(encoding="utf-8"))["argv"]
+    assert c_argv[:4] == ["exec", "resume", "codex-sess-1", "--sandbox"]
+    assert "read-only" in c_argv
+    assert "--full-auto" not in c_argv
+
+    cl_argv = json.loads(obs_claude.read_text(encoding="utf-8"))["argv"]
+    assert "--resume" in cl_argv and "claude-sess-1" in cl_argv
+    assert "--permission-mode" in cl_argv and "plan" in cl_argv
+    assert "--dangerously-skip-permissions" not in cl_argv
+
+
+
 
 
 
