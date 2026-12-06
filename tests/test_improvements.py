@@ -597,5 +597,65 @@ def test_tray_needs_you_notifications_metadata_only(tmp_path):
     assert "ANOTHER-SECRET-BODY" not in combined
 
 
+def test_tray_prune_in_use_and_toggle_native(tmp_path, monkeypatch):
+    import shutil
+
+    from agent_board.tray import TrayController
+
+    root = tmp_path / "AppRoot"
+    cfg_dir = root / "config"
+    state_dir = root / "state"
+    releases_dir = root / "releases"
+    cfg_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    releases_dir.mkdir(parents=True)
+    cfg_path = cfg_dir / "board.json"
+    cfg_path.write_text(json.dumps(config()), encoding="utf-8")
+    db_path = state_dir / "board.sqlite3"
+    (root / "current.txt").write_text("20261206-7\r\n", encoding="utf-8")
+
+    for idx in range(1, 8):
+        rel = releases_dir / f"20261206-{idx}"
+        (rel / "venv" / "Scripts").mkdir(parents=True)
+        (rel / "venv" / "Scripts" / "pythonw.exe").write_bytes(b"stub")
+        (rel / "runtime.py").write_text("pass\n", encoding="utf-8")
+        (rel / "manifest.json").write_text(
+            json.dumps({"status": "ready", "created_at": f"2026-12-06T0{idx}:00:00+00:00"}),
+            encoding="utf-8",
+        )
+    bad = releases_dir / "20261206-bad"
+    bad.mkdir()
+
+    monkeypatch.setenv("AMB_RELEASE", "20261206-7")
+    ctrl = TrayController(cfg_path, db_path, host="127.0.0.1", port=0)
+    ok, _ = ctrl.start()
+    assert ok is True
+    try:
+        assert ctrl.enable_native_dispatch is False
+        ok2, _ = ctrl.toggle_native_dispatch()
+        assert ok2 is True
+        assert ctrl.enable_native_dispatch is True
+        assert "Native push ON" in ctrl.status_summary()
+
+        # Simulate release 20261206-1 locked by an old MCP bridge while 20261206-2 and bad can delete.
+        real_rmtree = shutil.rmtree
+
+        def flaky_rmtree(path, *args, **kwargs):
+            if str(path).endswith("20261206-1"):
+                raise PermissionError("DLL in use")
+            return real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", flaky_rmtree)
+        res = ctrl.prune_old_releases(keep=5, delete_failed=True)
+        assert res["removed_ready"] == ["20261206-2"]
+        assert res["removed_failed"] == ["20261206-bad"]
+        assert res["skipped_in_use"] == ["20261206-1"]
+        assert not bad.exists()
+        assert (releases_dir / "20261206-7").exists()
+    finally:
+        ctrl.stop()
+
+
+
 
 

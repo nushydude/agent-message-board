@@ -340,16 +340,33 @@ def prune(root, *, keep=5, delete_failed=False, dry_run=False):
             kept_ready.append(active_entry)
     to_remove_failed = [entry for entry in failed if delete_failed and entry.name != active]
     retained_failed = [entry for entry in failed if entry not in to_remove_failed]
-    if not dry_run:
-        for entry in to_remove_ready + to_remove_failed:
-            shutil.rmtree(entry)
+    removed_ready = []
+    removed_failed = []
+    skipped_in_use = []
+    if dry_run:
+        removed_ready = [entry.name for entry in to_remove_ready]
+        removed_failed = [entry.name for entry in to_remove_failed]
+    else:
+        for entry in to_remove_ready:
+            try:
+                shutil.rmtree(entry)
+                removed_ready.append(entry.name)
+            except OSError:
+                skipped_in_use.append(entry.name)
+        for entry in to_remove_failed:
+            try:
+                shutil.rmtree(entry)
+                removed_failed.append(entry.name)
+            except OSError:
+                skipped_in_use.append(entry.name)
     summary = {
         "active": active,
         "dry_run": dry_run,
         "kept": [entry.name for entry in kept_ready],
-        "removed_ready": [entry.name for entry in to_remove_ready],
-        "removed_failed": [entry.name for entry in to_remove_failed],
+        "removed_ready": removed_ready,
+        "removed_failed": removed_failed,
         "retained_failed": [entry.name for entry in retained_failed],
+        "skipped_in_use": skipped_in_use,
     }
     print(json.dumps(summary, indent=2))
     return summary
