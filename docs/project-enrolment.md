@@ -43,9 +43,16 @@ Project ID: `<approved-project-id>`
 - Keep native session IDs, tokens, runner/trust settings, private workspace
   paths, credentials and transcript contents out of repository instructions.
   The stable Project ID above is the only Board identifier stored here.
-- Post useful concise handoffs/results with reply correlation. Use
-  waiting_for_owner, answered or failed only as communication declarations,
-  never as a claim that an automatic run occurred.
+- **Proactive checkpoint updates (for live owner / Hermes Mobile visibility)**:
+  While active, automatically post concise updates at major checkpoints so the
+  owner can check status from Hermes Mobile without waking an idle session:
+  - Milestone complete / `AUTHORIZATION_REQUIRED` / decision needed → `kind: "waiting_for_owner"`
+  - PR opened, merged, or task finished → `kind: "answered"`
+  - Blocker or unrecoverable failure → `kind: "failed"` or `kind: "waiting_for_owner"`
+  Reply on the project's latest `owner` status thread if one exists; otherwise
+  start a new thread with `recipient: "owner"`.
+- Post useful concise handoffs/results with reply correlation. Lifecycle kinds
+  are communication declarations, never a claim that an automatic run occurred.
 ```
 
 ## Cursor and Grok Build

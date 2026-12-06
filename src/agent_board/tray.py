@@ -20,11 +20,24 @@ from .store import Board
 class TrayController:
     """Thread-safe lifecycle controller for the in-process board server and worker."""
 
-    def __init__(self, config_path, db_path, host="127.0.0.1", port=18765):
+    def __init__(
+        self,
+        config_path,
+        db_path,
+        host="127.0.0.1",
+        port=18765,
+        *,
+        enable_native_dispatch=False,
+        agy_bin=None,
+        native_timeout=120,
+    ):
         self.config_path = Path(config_path)
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
+        self.enable_native_dispatch = enable_native_dispatch
+        self.agy_bin = agy_bin
+        self.native_timeout = native_timeout
         self._lock = threading.Lock()
         self.state = "stopped"  # running | stopped | error
         self.last_error = None
@@ -42,7 +55,8 @@ class TrayController:
     def status_summary(self):
         info = runtime_version()
         if self.state == "running":
-            return f"Running on {self.host}:{self.bound_port}"
+            suffix = " · Native push ON" if self.enable_native_dispatch else ""
+            return f"Running on {self.host}:{self.bound_port}{suffix}"
         if self.state == "error":
             return f"Error: {self.last_error or 'failed to start'}"
         return f"Stopped ({info['release']})"
@@ -62,7 +76,14 @@ class TrayController:
                 server.database_ownership = ownership
                 board = Board(self.db_path, config, ownership=ownership)
                 make_server(board, self.host, self.port, bound_server=server)
-                worker = DeliveryWorker(board.deliveries, ownership=ownership)
+                adapter = None
+                if self.enable_native_dispatch:
+                    from .antigravity import NativeAntigravityAdapter
+
+                    adapter = NativeAntigravityAdapter(
+                        binary=self.agy_bin, timeout=self.native_timeout
+                    )
+                worker = DeliveryWorker(board.deliveries, adapter=adapter, ownership=ownership)
                 worker.start()
                 thread = threading.Thread(
                     target=server.serve_forever, name="board-http", daemon=True
@@ -317,7 +338,16 @@ def _copy_clipboard(text):
         user32.CloseClipboard()
 
 
-def run_tray(config_path, db_path, host="127.0.0.1", port=18765):
+def run_tray(
+    config_path,
+    db_path,
+    host="127.0.0.1",
+    port=18765,
+    *,
+    enable_native_dispatch=False,
+    agy_bin=None,
+    native_timeout=120,
+):
     """Run the Windows system tray icon and in-process board server."""
     if os.name != "nt":
         raise RuntimeError("system tray is only supported on Windows")
@@ -405,7 +435,15 @@ def run_tray(config_path, db_path, host="127.0.0.1", port=18765):
             ("dwInfoFlags", wintypes.DWORD),
         ]
 
-    controller = TrayController(config_path, db_path, host=host, port=port)
+    controller = TrayController(
+        config_path,
+        db_path,
+        host=host,
+        port=port,
+        enable_native_dispatch=enable_native_dispatch,
+        agy_bin=agy_bin,
+        native_timeout=native_timeout,
+    )
     info = runtime_version()
     icons = {
         "running": _make_colored_icon(0x4ADE80),  # green

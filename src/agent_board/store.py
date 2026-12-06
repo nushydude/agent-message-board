@@ -446,7 +446,10 @@ class Board:
             recipient = args.get("recipient") or project.get("default_agent")
             if not recipient:
                 raise BoardError("project is unassigned", 409)
-            if recipient not in project["grants"] or project["grants"][recipient] != "agent":
+            if recipient not in project["grants"] or project["grants"][recipient] not in (
+                "agent",
+                "owner",
+            ):
                 raise BoardError("recipient is not an assigned agent", 403)
             if recipient == actor:
                 raise BoardError("recipient must differ from sender")

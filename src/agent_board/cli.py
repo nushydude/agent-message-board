@@ -22,11 +22,25 @@ def main():
     serve.add_argument("--db", type=Path, required=True)
     serve.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument(
+        "--enable-native-dispatch",
+        action="store_true",
+        help="Opt in to native agy CLI dispatch (--mode plan --sandbox) for approved bindings",
+    )
+    serve.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
+    serve.add_argument("--native-timeout", type=int, default=120)
     tray = commands.add_parser("tray", help="Run Windows system tray host for the board service")
     tray.add_argument("--config", type=Path, required=True)
     tray.add_argument("--db", type=Path, required=True)
     tray.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     tray.add_argument("--port", type=int, default=18765)
+    tray.add_argument(
+        "--enable-native-dispatch",
+        action="store_true",
+        help="Opt in to native agy CLI dispatch (--mode plan --sandbox) for approved bindings",
+    )
+    tray.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
+    tray.add_argument("--native-timeout", type=int, default=120)
     commands.add_parser(
         "mcp", help="Run stdio MCP bridge using AGENT_BOARD_URL and AGENT_BOARD_TOKEN"
     )
@@ -79,7 +93,15 @@ def main():
     elif args.command == "tray":
         from .tray import run_tray
 
-        run_tray(args.config, args.db, host=args.host, port=args.port)
+        run_tray(
+            args.config,
+            args.db,
+            host=args.host,
+            port=args.port,
+            enable_native_dispatch=args.enable_native_dispatch,
+            agy_bin=args.agy_bin,
+            native_timeout=args.native_timeout,
+        )
     elif args.command == "doctor":
         import sys
 
@@ -152,7 +174,14 @@ def main():
             server.database_ownership = ownership
             board = Board(args.db, config, ownership=ownership)
             make_server(board, args.host, args.port, bound_server=server)
-            worker = DeliveryWorker(board.deliveries, ownership=ownership)
+            adapter = None
+            if args.enable_native_dispatch:
+                from .antigravity import NativeAntigravityAdapter
+
+                adapter = NativeAntigravityAdapter(
+                    binary=args.agy_bin, timeout=args.native_timeout
+                )
+            worker = DeliveryWorker(board.deliveries, adapter=adapter, ownership=ownership)
             worker.start()
             print(
                 json.dumps(
