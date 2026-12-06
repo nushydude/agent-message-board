@@ -174,14 +174,15 @@ def main():
             server.database_ownership = ownership
             board = Board(args.db, config, ownership=ownership)
             make_server(board, args.host, args.port, bound_server=server)
-            adapter = None
             if args.enable_native_dispatch:
                 from .antigravity import NativeAntigravityAdapter
 
                 adapter = NativeAntigravityAdapter(
                     binary=args.agy_bin, timeout=args.native_timeout
                 )
-            worker = DeliveryWorker(board.deliveries, adapter=adapter, ownership=ownership)
+                worker = DeliveryWorker(board.deliveries, adapter, ownership=ownership)
+            else:
+                worker = DeliveryWorker(board.deliveries, ownership=ownership)
             worker.start()
             print(
                 json.dumps(

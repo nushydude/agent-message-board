@@ -76,14 +76,15 @@ class TrayController:
                 server.database_ownership = ownership
                 board = Board(self.db_path, config, ownership=ownership)
                 make_server(board, self.host, self.port, bound_server=server)
-                adapter = None
                 if self.enable_native_dispatch:
                     from .antigravity import NativeAntigravityAdapter
 
                     adapter = NativeAntigravityAdapter(
                         binary=self.agy_bin, timeout=self.native_timeout
                     )
-                worker = DeliveryWorker(board.deliveries, adapter=adapter, ownership=ownership)
+                    worker = DeliveryWorker(board.deliveries, adapter, ownership=ownership)
+                else:
+                    worker = DeliveryWorker(board.deliveries, ownership=ownership)
                 worker.start()
                 thread = threading.Thread(
                     target=server.serve_forever, name="board-http", daemon=True
