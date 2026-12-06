@@ -1,0 +1,296 @@
+"""Tests for MCP ergonomics, delivery reconciliation/health, SSE/extras, and operator CLI."""
+
+import json
+import threading
+
+import httpx
+import pytest
+from test_board import config, make_board, post
+from test_delivery import enqueue, setup_binding
+from test_monitor import auth, running
+
+from agent_board.delivery import DeliveryWorker
+from agent_board.operator import build_post_args, config_diff, doctor
+from agent_board.ownership import DatabaseOwnership
+from agent_board.store import BoardError
+
+
+def test_inbox_unread_only_limit_and_thread_delta(tmp_path):
+    board = make_board(tmp_path)
+    m1 = post(board, recipient="codex", body="First", idempotency_key="k1")
+    m2 = post(
+        board,
+        recipient="codex",
+        thread_id=m1["thread_id"],
+        body="Second",
+        idempotency_key="k2",
+    )
+    m3 = post(
+        board,
+        recipient="codex",
+        thread_id=m1["thread_id"],
+        body="Third",
+        idempotency_key="k3",
+    )
+    board.call("codex", "ack_message", {"message_id": m1["id"]})
+
+    all_inbox = board.call("codex", "list_inbox", {"project": "pilot"})
+    assert [m["id"] for m in all_inbox] == [m1["id"], m2["id"], m3["id"]]
+
+    unread = board.call("codex", "list_inbox", {"project": "pilot", "unread_only": True})
+    assert [m["id"] for m in unread] == [m2["id"], m3["id"]]
+
+    capped = board.call("codex", "list_inbox", {"project": "pilot", "unread_only": True, "limit": 1})
+    assert [m["id"] for m in capped] == [m2["id"]]
+
+    delta = board.call(
+        "codex", "read_thread", {"thread_id": m1["thread_id"], "since_message_id": m1["id"]}
+    )
+    assert [m["id"] for m in delta["messages"]] == [m2["id"], m3["id"]]
+
+    with pytest.raises(BoardError) as exc:
+        board.call("codex", "read_thread", {"thread_id": m1["thread_id"], "since_message_id": "nope"})
+    assert exc.value.status == 404
+
+    for bad_limit in (0, -1, 501, True, "5"):
+        with pytest.raises(BoardError):
+            board.call("codex", "list_inbox", {"limit": bad_limit})
+
+
+def test_list_threads_limit_and_wal_mode(tmp_path):
+    board = make_board(tmp_path)
+    with board.connect() as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "wal"
+
+    t1 = post(board, recipient="codex", body="T1", idempotency_key="t1")["thread_id"]
+    t2 = post(board, recipient="codex", body="T2", idempotency_key="t2")["thread_id"]
+    t3 = post(board, recipient="codex", body="T3", idempotency_key="t3")["thread_id"]
+
+    all_threads = board.call("owner", "list_threads", {"project": "pilot"})
+    assert [t["id"] for t in all_threads] == [t1, t2, t3]
+    limited = board.call("owner", "list_threads", {"project": "pilot", "limit": 2})
+    assert [t["id"] for t in limited] == [t2, t3]
+
+
+def test_cancel_reconcile_events_and_health(tmp_path):
+    board = make_board(tmp_path)
+    binding = setup_binding(board, tmp_path)
+
+    m1 = post(board, recipient="codex", body="Task 1", idempotency_key="d1")
+    m2 = post(board, recipient="codex", body="Task 2", idempotency_key="d2")
+    m3 = post(board, recipient="codex", body="Task 3", idempotency_key="d3")
+    j1 = enqueue(board, binding, m1)
+    j2 = enqueue(board, binding, m2)
+    j3 = enqueue(board, binding, m3)
+
+    # Cancel j3 while queued.
+    cancelled = board.call(
+        "owner", "cancel_delivery", {"project": "pilot", "delivery_id": j3["id"], "reason": "no longer needed"}
+    )
+    assert cancelled["state"] == "failed"
+    assert cancelled["reason"] == "cancelled_by_owner"
+    with pytest.raises(BoardError) as exc:
+        board.call("owner", "cancel_delivery", {"project": "pilot", "delivery_id": j3["id"]})
+    assert exc.value.status == 409
+
+    # Mark j1 uncertain (simulating interrupted dispatch) — binding is now fenced.
+    with board.connect() as db:
+        board.deliveries.event(db, j1["id"], "uncertain", "interrupted_dispatch")
+
+    health = board.call("owner", "delivery_health", {"project": "pilot"})
+    assert health["status"] == "unmanaged"
+    assert health["uncertain_count"] == 1
+    assert health["fenced_bindings"] == [binding["id"]]
+
+    # Non-owner is denied on all new owner tools.
+    for tool, payload in (
+        ("delivery_health", {"project": "pilot"}),
+        ("get_delivery_events", {"project": "pilot", "delivery_id": j1["id"]}),
+        ("cancel_delivery", {"project": "pilot", "delivery_id": j2["id"]}),
+        (
+            "reconcile_delivery",
+            {
+                "project": "pilot",
+                "delivery_id": j1["id"],
+                "resolution": "abandoned",
+                "note": "checked",
+            },
+        ),
+    ):
+        with pytest.raises(BoardError) as exc:
+            board.call("codex", tool, payload)
+        assert exc.value.status == 403
+
+    # Sensitive note rejected.
+    with pytest.raises(BoardError, match="sensitive"):
+        board.call(
+            "owner",
+            "reconcile_delivery",
+            {
+                "project": "pilot",
+                "delivery_id": j1["id"],
+                "resolution": "abandoned",
+                "note": "Bearer leaked-secret",
+            },
+        )
+
+    # Start worker; j2 stays fenced while j1 is uncertain.
+    ran = []
+    done = threading.Event()
+
+    class Adapter:
+        def dispatch(self, target, message, delivered):
+            ran.append(message["id"])
+            delivered()
+            done.set()
+            return {"summary": "Ran after unfence", "owner_follow_up": None, "new_job": None}
+
+    worker = DeliveryWorker(board.deliveries, Adapter())
+    worker.start()
+    try:
+        running_health = board.call("owner", "delivery_health", {"project": "pilot"})
+        assert running_health["status"] == "running"
+        assert ran == []
+
+        # Reconcile j1 -> unfences binding and wakes worker to run j2 (never retrying j1).
+        reconciled = board.call(
+            "owner",
+            "reconcile_delivery",
+            {
+                "project": "pilot",
+                "delivery_id": j1["id"],
+                "resolution": "confirmed_not_run",
+                "note": "Verified native session had no turn",
+            },
+        )
+        assert reconciled["state"] == "failed"
+        assert reconciled["reason"] == "reconciled:confirmed_not_run"
+        assert reconciled["reconciliation"]["reconciled_by"] == "owner"
+
+        assert done.wait(5)
+    finally:
+        worker.stop()
+
+    assert ran == [m2["id"]]
+    events_view = board.call(
+        "owner", "get_delivery_events", {"project": "pilot", "delivery_id": j1["id"]}
+    )
+    assert events_view["reconciliation"]["resolution"] == "confirmed_not_run"
+    assert len(events_view["events"]) >= 3
+
+
+def test_monitor_extras_and_sse_live_events(tmp_path):
+    board = make_board(tmp_path)
+    binding = setup_binding(board, tmp_path)
+    msg = post(board, recipient="codex", body="Check this", idempotency_key="m-enqueue")
+    enqueue(board, binding, msg)
+    wait_msg = post(
+        board,
+        "codex",
+        thread_id=msg["thread_id"],
+        reply_to=msg["id"],
+        body="Need decision",
+        kind="waiting_for_owner",
+        idempotency_key="m-wait",
+    )
+
+    with running(board) as origin, httpx.Client(trust_env=False) as client:
+        # /api/monitor/extras bearer-only
+        assert client.get(origin + "/api/monitor/extras").status_code == 401
+        assert client.get(origin + "/api/monitor/extras", headers=auth("codex")).status_code == 403
+        resp = client.get(origin + "/api/monitor/extras", headers=auth())
+        assert resp.status_code == 200
+        extras = resp.json()
+        assert extras["message_kinds"][wait_msg["id"]] == "waiting_for_owner"
+        assert len(extras["deliveries"]) == 1
+        assert "native_session_id" not in json.dumps(extras)
+        assert "workspace" not in json.dumps(extras)
+
+        # Create browser session cookie and verify /browser/extras + /browser/events SSE
+        login = client.post(
+            origin + "/browser/session",
+            content="{}",
+            headers={
+                **auth(),
+                "Content-Type": "application/json",
+                "Origin": origin,
+                "X-Board-CSRF": "1",
+            },
+        )
+        assert login.status_code == 200
+        assert (
+            client.get(origin + "/browser/extras", headers={"X-Board-CSRF": "1"}).status_code == 200
+        )
+
+        # SSE rejects foreign origin
+        assert (
+            client.get(origin + "/browser/events", headers={"Origin": "https://evil.example"}).status_code
+            == 403
+        )
+
+        received = []
+        connected = threading.Event()
+
+        def read_sse():
+            with client.stream("GET", origin + "/browser/events", timeout=10) as stream:
+                assert stream.status_code == 200
+                for line in stream.iter_lines():
+                    if line.startswith("data: "):
+                        received.append(json.loads(line[6:])["revision"])
+                        if len(received) == 1:
+                            connected.set()
+                        elif len(received) >= 2:
+                            break
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+        assert connected.wait(5)
+        post(board, recipient="codex", body="Trigger SSE", idempotency_key="sse-trigger")
+        reader.join(5)
+        assert len(received) >= 2
+        assert received[1] > received[0]
+
+
+def test_operator_doctor_and_config_diff(tmp_path):
+    cfg = config()
+    cfg_path = tmp_path / "board.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    board = make_board(tmp_path)
+    db_path = board.path
+
+    report = doctor(cfg_path, db_path)
+    assert report["ok"] is True
+    assert report["config_valid"] is True
+    assert report["db_integrity"] == "ok"
+    assert report["journal_mode"].lower() == "wal"
+    assert report["lock_held"] is False
+    assert cfg["actors"]["owner"]["token"] not in json.dumps(report)
+
+    with DatabaseOwnership(db_path):
+        held_report = doctor(cfg_path, db_path)
+        assert held_report["lock_held"] is True
+
+    # Modify config copy and preview diff without touching DB.
+    updated = json.loads(json.dumps(cfg))
+    updated["projects"][0]["description"] = "Updated description"
+    updated["projects"].append(
+        {
+            "slug": "new-proj",
+            "name": "New Project",
+            "default_agent": None,
+            "grants": {"owner": "owner"},
+        }
+    )
+    updated_path = tmp_path / "board-next.json"
+    updated_path.write_text(json.dumps(updated), encoding="utf-8")
+
+    diff = config_diff(updated_path, db_path)
+    assert [p["slug"] for p in diff["added"]] == ["new-proj"]
+    assert [c["slug"] for c in diff["changed"]] == ["pilot"]
+    assert diff["unchanged"] == ["private"]
+    assert diff["removed"] == []
+
+    post_args = build_post_args(project="pilot", recipient="codex", body="Hello")
+    assert post_args["idempotency_key"].startswith("owner-")
+    assert post_args["kind"] == "message"

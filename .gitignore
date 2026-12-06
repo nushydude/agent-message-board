@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+local/
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+.env
+.test-scratch/
+*.delivery.lock

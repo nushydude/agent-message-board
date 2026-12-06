@@ -1,0 +1,41 @@
+{
+  "actors": {
+    "owner": {
+      "token": "synthetic-owner-token-000000000000",
+      "owner": true,
+      "runner_scope": "hermes-owner-pilot",
+      "trust_scope": "manual-local"
+    },
+    "codex": {
+      "token": "synthetic-codex-token-000000000000",
+      "runner_scope": "codex-selected-runner",
+      "trust_scope": "manual-local"
+    },
+    "hermes": {
+      "token": "synthetic-hermes-token-00000000000",
+      "runner_scope": "hermes-selected-runner",
+      "trust_scope": "manual-local"
+    },
+    "monitor": {
+      "token": "synthetic-monitor-token-0000000000",
+      "runner_scope": "local-owner-monitor",
+      "trust_scope": "read-only"
+    }
+  },
+  "projects": [
+    {
+      "slug": "pilot",
+      "name": "Synthetic pilot",
+      "description": "Local manual pull inbox; no automatic dispatch",
+      "links": [],
+      "default_agent": "codex",
+      "grants": {"owner": "owner", "codex": "agent", "hermes": "agent", "monitor": "reader"}
+    },
+    {
+      "slug": "unassigned",
+      "name": "Visible but not dispatchable",
+      "default_agent": null,
+      "grants": {"owner": "owner", "monitor": "reader"}
+    }
+  ]
+}
