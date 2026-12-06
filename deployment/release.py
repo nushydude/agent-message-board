@@ -298,6 +298,63 @@ def backup(root, *, stopped=False):
     return destination
 
 
+def _release_ready_key(path):
+    manifest = path / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "ready":
+        return None
+    stamp = data.get("created_at") or data.get("staged_at") or ""
+    return (stamp if isinstance(stamp, str) else "", manifest.stat().st_mtime, path.name)
+
+
+def prune(root, *, keep=5, delete_failed=False, dry_run=False):
+    """Keep the active release and newest N ready releases; optionally delete failed ones."""
+    if keep < 1:
+        raise ValueError("--keep must be at least 1")
+    root = Path(root).resolve()
+    releases_dir = root / "releases"
+    current_file = root / "current.txt"
+    active = current_file.read_text(encoding="utf-8").strip() if current_file.is_file() else None
+    ready = []
+    failed = []
+    if releases_dir.is_dir():
+        for entry in sorted(releases_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            key = _release_ready_key(entry)
+            if key is not None:
+                ready.append((key, entry))
+            else:
+                failed.append(entry)
+    ready.sort(key=lambda item: item[0], reverse=True)
+    kept_ready = [entry for _, entry in ready[:keep]]
+    to_remove_ready = [entry for _, entry in ready[keep:] if entry.name != active]
+    if active and all(entry.name != active for entry in kept_ready):
+        active_entry = next((entry for _, entry in ready if entry.name == active), None)
+        if active_entry is not None:
+            kept_ready.append(active_entry)
+    to_remove_failed = [entry for entry in failed if delete_failed and entry.name != active]
+    retained_failed = [entry for entry in failed if entry not in to_remove_failed]
+    if not dry_run:
+        for entry in to_remove_ready + to_remove_failed:
+            shutil.rmtree(entry)
+    summary = {
+        "active": active,
+        "dry_run": dry_run,
+        "kept": [entry.name for entry in kept_ready],
+        "removed_ready": [entry.name for entry in to_remove_ready],
+        "removed_failed": [entry.name for entry in to_remove_failed],
+        "retained_failed": [entry.name for entry in retained_failed],
+    }
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -314,6 +371,13 @@ def main():
             child.add_argument("--release", required=True)
         if command in ("activate", "rollback", "backup"):
             child.add_argument("--stopped", action="store_true")
+    prune_parser = commands.add_parser(
+        "prune", help="Remove old releases beyond --keep and optionally failed/incomplete ones"
+    )
+    prune_parser.add_argument("--root", type=Path, required=True)
+    prune_parser.add_argument("--keep", type=int, default=5)
+    prune_parser.add_argument("--delete-failed", action="store_true")
+    prune_parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if not args.root.is_absolute():
         parser.error("--root must be an absolute path")
@@ -321,6 +385,13 @@ def main():
         stage(args.root, args.source, args.release, python=args.python)
     elif args.command == "backup":
         backup(args.root, stopped=args.stopped)
+    elif args.command == "prune":
+        prune(
+            args.root,
+            keep=args.keep,
+            delete_failed=args.delete_failed,
+            dry_run=args.dry_run,
+        )
     elif args.command == "smoke":
         release = release_path(args.root.resolve(), args.release)
         verify_release(release)

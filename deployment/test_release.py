@@ -378,5 +378,47 @@ class ReleaseSafetyTests(unittest.TestCase):
         print(f"Synthetic rehearsal retained at {root}")
 
 
+class PruneReleaseTests(unittest.TestCase):
+    def test_prune_keeps_newest_and_active_and_handles_failed(self):
+        spec = importlib.util.spec_from_file_location("release_tool", HERE / "release.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            releases = root / "releases"
+            releases.mkdir()
+            for idx in range(1, 8):
+                rel = releases / f"20261206-{idx}"
+                rel.mkdir()
+                (rel / "manifest.json").write_text(
+                    json.dumps({"status": "ready", "created_at": f"2026-12-06T0{idx}:00:00+00:00"}),
+                    encoding="utf-8",
+                )
+            failed = releases / "20261206-bad"
+            failed.mkdir()
+            # Active release is the oldest one — must never be deleted even when keep=5.
+            (root / "current.txt").write_text("20261206-1\r\n", encoding="utf-8")
+
+            dry = module.prune(root, keep=5, delete_failed=True, dry_run=True)
+            self.assertEqual(dry["removed_ready"], ["20261206-2"])
+            self.assertEqual(dry["removed_failed"], ["20261206-bad"])
+            self.assertTrue((releases / "20261206-2").exists())
+            self.assertTrue(failed.exists())
+
+            keep_failed = module.prune(root, keep=5, delete_failed=False, dry_run=False)
+            self.assertEqual(keep_failed["removed_ready"], ["20261206-2"])
+            self.assertEqual(keep_failed["removed_failed"], [])
+            self.assertEqual(keep_failed["retained_failed"], ["20261206-bad"])
+            self.assertFalse((releases / "20261206-2").exists())
+            self.assertTrue((releases / "20261206-1").exists())
+            self.assertTrue(failed.exists())
+
+            final = module.prune(root, keep=5, delete_failed=True, dry_run=False)
+            self.assertEqual(final["removed_failed"], ["20261206-bad"])
+            self.assertFalse(failed.exists())
+            self.assertTrue((releases / "20261206-1").exists())
+            self.assertTrue((releases / "20261206-7").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
