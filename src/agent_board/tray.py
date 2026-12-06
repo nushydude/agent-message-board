@@ -178,10 +178,10 @@ class TrayController:
                 board = Board(self.db_path, config, ownership=ownership)
                 make_server(board, self.host, self.port, bound_server=server)
                 if self.enable_native_dispatch:
-                    from .antigravity import NativeAntigravityAdapter
+                    from .providers import MultiProviderAdapter
 
-                    adapter = NativeAntigravityAdapter(
-                        binary=self.agy_bin, timeout=self.native_timeout
+                    adapter = MultiProviderAdapter(
+                        agy_bin=self.agy_bin, timeout=self.native_timeout
                     )
                     worker = DeliveryWorker(board.deliveries, adapter, ownership=ownership)
                 else:
