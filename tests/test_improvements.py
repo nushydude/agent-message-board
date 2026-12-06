@@ -462,3 +462,55 @@ def test_native_antigravity_adapter_opt_in_and_fail_closed(tmp_path):
     assert "Summarize Milestone 6" in observed["stdin"]
 
 
+def test_tray_staged_update_detection_and_backup_switch(tmp_path, monkeypatch):
+    from agent_board.tray import TrayController, find_staged_update
+
+    root = tmp_path / "AppRoot"
+    cfg_dir = root / "config"
+    state_dir = root / "state"
+    releases_dir = root / "releases"
+    cfg_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    releases_dir.mkdir(parents=True)
+
+    cfg_path = cfg_dir / "board.json"
+    cfg_path.write_text(json.dumps(config()), encoding="utf-8")
+    db_path = state_dir / "board.sqlite3"
+    (root / "current.txt").write_text("20261206-8\r\n", encoding="utf-8")
+
+    def make_release(name, status="ready", stamp="2026-12-06T08:00:00+00:00"):
+        rel = releases_dir / name
+        (rel / "venv" / "Scripts").mkdir(parents=True)
+        (rel / "venv" / "Scripts" / "pythonw.exe").write_bytes(b"stub")
+        (rel / "runtime.py").write_text("pass\n", encoding="utf-8")
+        if status is not None:
+            (rel / "manifest.json").write_text(
+                json.dumps({"status": status, "created_at": stamp}), encoding="utf-8"
+            )
+
+    make_release("20261206-8", "ready", "2026-12-06T08:00:00+00:00")
+    make_release("20261206-9", "ready", "2026-12-06T09:00:00+00:00")
+    make_release("20261206-broken", None)
+
+    assert find_staged_update(root, "20261206-8") == "20261206-9"
+    assert find_staged_update(root, "20261206-9") is None
+
+    monkeypatch.setenv("AMB_RELEASE", "20261206-8")
+    ctrl = TrayController(cfg_path, db_path, host="127.0.0.1", port=0)
+    ok, _ = ctrl.start()
+    assert ok is True
+    assert ctrl.staged_update() == "20261206-9"
+
+    upgraded, info = ctrl.upgrade_to("20261206-9", relaunch=False)
+    assert upgraded is True
+    assert info["release"] == "20261206-9"
+    assert ctrl.state == "stopped"
+    assert (root / "current.txt").read_bytes() == b"20261206-9\r\n"
+    backup_dir = tmp_path / info["backup_dir"]
+    assert (backup_dir / "board.json").is_file()
+    assert (backup_dir / "board.sqlite3").is_file()
+    assert (backup_dir / "backup.json").is_file()
+    assert ctrl.run_doctor()["lock_held"] is False
+
+
+

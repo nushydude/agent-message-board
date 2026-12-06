@@ -1,12 +1,18 @@
 """Windows system tray host for Agent Message Board (zero extra dependencies)."""
 
 import ctypes
+import hashlib
 import json
 import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import threading
+import uuid
 import webbrowser
 from ctypes import wintypes
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import runtime_version
@@ -15,6 +21,91 @@ from .http import bind_server, make_server
 from .operator import doctor
 from .ownership import DatabaseOwnership
 from .store import Board
+
+RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+
+def _ready_release_key(entry):
+    manifest = entry / "manifest.json"
+    pythonw = entry / "venv" / "Scripts" / "pythonw.exe"
+    runtime_py = entry / "runtime.py"
+    if not manifest.is_file() or not runtime_py.is_file() or (os.name == "nt" and not pythonw.is_file()):
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "ready":
+        return None
+    stamp = data.get("created_at") or data.get("staged_at") or ""
+    return (stamp if isinstance(stamp, str) else "", manifest.stat().st_mtime, entry.name)
+
+
+def find_staged_update(app_root, current_release):
+    """Return the newest ready release ID in app_root/releases if different from current_release."""
+    if not app_root:
+        return None
+    releases_dir = Path(app_root) / "releases"
+    if not releases_dir.is_dir():
+        return None
+    ready = []
+    for entry in releases_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or not RELEASE_ID_RE.fullmatch(entry.name):
+            continue
+        key = _ready_release_key(entry)
+        if key is not None:
+            ready.append((key, entry.name))
+    if not ready:
+        return None
+    ready.sort(key=lambda item: item[0], reverse=True)
+    newest = ready[0][1]
+    return newest if newest != current_release else None
+
+
+def backup_and_switch_release(app_root, config_path, db_path, target_release):
+    """Verify target release, take a consistent SQLite/config backup, and atomically update current.txt."""
+    if not RELEASE_ID_RE.fullmatch(target_release):
+        raise ValueError("invalid release identifier")
+    root = Path(app_root).resolve()
+    target_dir = root / "releases" / target_release
+    if _ready_release_key(target_dir) is None:
+        raise ValueError(f"release {target_release} is not ready")
+
+    config_file = Path(config_path).resolve()
+    db_file = Path(db_path).resolve()
+    backup_dir = root / "backups" / (
+        datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    )
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    if config_file.is_file():
+        shutil.copy2(config_file, backup_dir / "board.json")
+    if db_file.exists():
+        src = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)
+        dst = sqlite3.connect(backup_dir / "board.sqlite3")
+        try:
+            src.backup(dst)
+            if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("backup failed SQLite integrity check")
+        finally:
+            dst.close()
+            src.close()
+    hashes = {}
+    for file in backup_dir.iterdir():
+        if file.is_file():
+            h = hashlib.sha256()
+            with file.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            hashes[file.name] = h.hexdigest()
+    (backup_dir / "backup.json").write_text(
+        json.dumps({"database_present": db_file.exists(), "sha256": hashes}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    tmp_selector = root / f".current.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_selector.write_bytes(f"{target_release}\r\n".encode("ascii"))
+    os.replace(tmp_selector, root / "current.txt")
+    return {"release": target_release, "backup_dir": str(backup_dir)}
 
 
 class TrayController:
@@ -156,6 +247,58 @@ class TrayController:
     def run_doctor(self):
         return doctor(self.config_path, self.db_path)
 
+    @property
+    def app_root(self):
+        candidate = self.db_path.resolve().parent.parent
+        return candidate if (candidate / "releases").is_dir() else None
+
+    def staged_update(self):
+        return find_staged_update(self.app_root, runtime_version()["release"])
+
+    def upgrade_to(self, target_release, *, relaunch=True):
+        """Stop server, take consistent backup, switch current.txt, and optionally relaunch new tray."""
+        root = self.app_root
+        if root is None:
+            return False, "No managed releases directory found."
+        was_running = self.state == "running"
+        self.stop()
+        try:
+            result = backup_and_switch_release(root, self.config_path, self.db_path, target_release)
+        except Exception as exc:  # noqa: BLE001
+            if was_running:
+                self.start()
+            return False, str(exc)
+        if relaunch:
+            rel_dir = root / "releases" / target_release
+            exe = rel_dir / "venv" / "Scripts" / "pythonw.exe"
+            cmd = [
+                str(exe),
+                "-I",
+                "-B",
+                str(rel_dir / "runtime.py"),
+                "tray",
+                "--config",
+                str(self.config_path),
+                "--db",
+                str(self.db_path),
+                "--host",
+                self.host,
+                "--port",
+                str(self.port),
+            ]
+            if self.enable_native_dispatch:
+                cmd.append("--enable-native-dispatch")
+            if self.agy_bin:
+                cmd.extend(["--agy-bin", str(self.agy_bin)])
+            if self.native_timeout != 120:
+                cmd.extend(["--native-timeout", str(self.native_timeout)])
+            env = {**os.environ, "AMB_RELEASE": target_release}
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            subprocess.Popen(cmd, cwd=str(root), env=env, creationflags=flags)
+        return True, result
+
 
 # --- Win32 System Tray Implementation ---
 
@@ -189,6 +332,7 @@ ID_RESTART = 1005
 ID_DOCTOR = 1006
 ID_FOLDER = 1007
 ID_EXIT = 1008
+ID_UPGRADE = 1009
 
 
 def _make_colored_icon(rgb_hex):
@@ -453,12 +597,15 @@ def run_tray(
     }
 
     hwnd_holder = [None]
+    pending_upgrade = [None]
 
     def update_tray(balloon_title=None, balloon_text=None):
         hwnd = hwnd_holder[0]
         if not hwnd:
             return
-        tip = f"Agent Message Board v{info['version']} ({info['release']})\n{controller.status_summary()}"
+        staged = controller.staged_update()
+        update_note = f"\nUpdate ready: {staged}" if staged else ""
+        tip = f"Agent Message Board v{info['version']} ({info['release']})\n{controller.status_summary()}{update_note}"
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = hwnd
@@ -478,6 +625,15 @@ def run_tray(
         ver_label = f"Agent Message Board v{info['version']} ({info['release']})"
         user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, ver_label)
         user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, controller.status_summary())
+        user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        staged = controller.staged_update()
+        pending_upgrade[0] = staged
+        if staged:
+            user32.AppendMenuW(
+                menu, MF_STRING, ID_UPGRADE, f"Upgrade to {staged} (Backup && Relaunch)"
+            )
+        else:
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "Up to date (no staged release)")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         running = controller.state == "running"
         user32.AppendMenuW(
@@ -538,6 +694,22 @@ def run_tray(
             if not target.exists():
                 target = controller.db_path.resolve().parent
             subprocess.Popen(["explorer", str(target)])
+        elif cmd == ID_UPGRADE:
+            target = pending_upgrade[0] or controller.staged_update()
+            if not target:
+                update_tray("Up to Date", "No newer staged release found.")
+                return
+            ok, detail = controller.upgrade_to(target, relaunch=True)
+            if ok:
+                user32.DestroyWindow(hwnd)
+            else:
+                update_tray("Upgrade Failed", str(detail))
+                user32.MessageBoxW(
+                    hwnd,
+                    f"Could not upgrade to {target}:\n{detail}",
+                    "Agent Message Board — Upgrade Failed",
+                    0x10,
+                )
         elif cmd == ID_EXIT:
             controller.stop()
             user32.DestroyWindow(hwnd)
