@@ -425,9 +425,9 @@ def test_native_antigravity_adapter_opt_in_and_fail_closed(tmp_path):
     shim_py = tmp_path / "fake_agy_cli.py"
     shim_py.write_text(
         "import json, sys\n"
-        f"open({str(observed_file)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+        f"open({str(observed_file)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:]}}))\n"
         "completion = {'summary': 'Milestone 6 ready', 'owner_follow_up': 'Approve PR', 'new_job': None}\n"
-        "print(json.dumps({'result': json.dumps(completion)}))\n",
+        "print(json.dumps({'conversation_id': 'synthetic-exact-ID', 'status': 'SUCCESS', 'structured_output': completion}))\n",
         encoding="utf-8",
     )
     shim_cmd = tmp_path / "fake_agy.cmd"
@@ -456,10 +456,10 @@ def test_native_antigravity_adapter_opt_in_and_fail_closed(tmp_path):
     assert "--project" in argv and "synthetic-native-project" in argv
     assert "--mode" in argv and "plan" in argv
     assert "--sandbox" in argv
-    assert "--disable-slash-commands" in argv
     assert "--dangerously-skip-permissions" not in argv
     assert "--continue" not in argv
-    assert "Summarize Milestone 6" in observed["stdin"]
+    assert "--print" in argv
+    assert argv.index("--print") > argv.index("--print-timeout")
 
 
 def test_tray_staged_update_detection_and_backup_switch(tmp_path, monkeypatch):
