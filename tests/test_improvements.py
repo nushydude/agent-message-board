@@ -202,6 +202,8 @@ def test_monitor_extras_and_sse_live_events(tmp_path):
         resp = client.get(origin + "/api/monitor/extras", headers=auth())
         assert resp.status_code == 200
         extras = resp.json()
+        assert extras["version"]
+        assert extras["release"]
         assert extras["message_kinds"][wait_msg["id"]] == "waiting_for_owner"
         assert len(extras["deliveries"]) == 1
         assert "native_session_id" not in json.dumps(extras)
@@ -294,3 +296,48 @@ def test_operator_doctor_and_config_diff(tmp_path):
     post_args = build_post_args(project="pilot", recipient="codex", body="Hello")
     assert post_args["idempotency_key"].startswith("owner-")
     assert post_args["kind"] == "message"
+
+
+def test_tray_controller_lifecycle_and_icon(tmp_path):
+    import os
+
+    from agent_board.tray import TrayController, _make_colored_icon
+
+    cfg = config()
+    cfg_path = tmp_path / "board.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    db_path = tmp_path / "tray.sqlite3"
+
+    ctrl = TrayController(cfg_path, db_path, host="127.0.0.1", port=0)
+    assert ctrl.state == "stopped"
+    ok, url = ctrl.start()
+    assert ok is True
+    assert ctrl.state == "running"
+    try:
+        with httpx.Client(trust_env=False) as client:
+            resp = client.get(url + "api/monitor/extras", headers=auth())
+            assert resp.status_code == 200
+            assert resp.json()["version"]
+        rep = ctrl.run_doctor()
+        assert rep["ok"] is True
+        assert rep["lock_held"] is True
+
+        ok2, _ = ctrl.restart()
+        assert ok2 is True
+        assert ctrl.state == "running"
+    finally:
+        ctrl.stop()
+    assert ctrl.state == "stopped"
+    assert ctrl.run_doctor()["lock_held"] is False
+
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        hicon = _make_colored_icon(0x4ADE80)
+        assert hicon
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        assert user32.DestroyIcon(hicon)
+

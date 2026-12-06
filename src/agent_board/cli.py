@@ -7,13 +7,26 @@ from pathlib import Path
 
 
 def main():
+    from . import runtime_version
+
+    info = runtime_version()
     parser = argparse.ArgumentParser(description="Local authenticated agent message board")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"agent-message-board {info['version']} (release: {info['release']})",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="Run foreground loopback HTTP service")
     serve.add_argument("--config", type=Path, required=True)
     serve.add_argument("--db", type=Path, required=True)
     serve.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     serve.add_argument("--port", type=int, default=8765)
+    tray = commands.add_parser("tray", help="Run Windows system tray host for the board service")
+    tray.add_argument("--config", type=Path, required=True)
+    tray.add_argument("--db", type=Path, required=True)
+    tray.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
+    tray.add_argument("--port", type=int, default=18765)
     commands.add_parser(
         "mcp", help="Run stdio MCP bridge using AGENT_BOARD_URL and AGENT_BOARD_TOKEN"
     )
@@ -63,6 +76,10 @@ def main():
         from .bridge import run_bridge
 
         asyncio.run(run_bridge())
+    elif args.command == "tray":
+        from .tray import run_tray
+
+        run_tray(args.config, args.db, host=args.host, port=args.port)
     elif args.command == "doctor":
         import sys
 
@@ -137,7 +154,16 @@ def main():
             make_server(board, args.host, args.port, bound_server=server)
             worker = DeliveryWorker(board.deliveries, ownership=ownership)
             worker.start()
-            print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}"}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "url": f"http://127.0.0.1:{server.server_port}",
+                        "version": info["version"],
+                        "release": info["release"],
+                    }
+                ),
+                flush=True,
+            )
             server.serve_forever()
         except KeyboardInterrupt:
             pass

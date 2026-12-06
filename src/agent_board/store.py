@@ -187,7 +187,12 @@ class Board:
                 ).fetchone()[0]
                 deliveries.append(item)
             worker = self.deliveries.worker_health_snapshot(db, allowed)
+            from . import runtime_version
+
+            ver = runtime_version()
             return {
+                "version": ver["version"],
+                "release": ver["release"],
                 "revision": self.revision,
                 "message_kinds": message_kinds,
                 "deliveries": deliveries,

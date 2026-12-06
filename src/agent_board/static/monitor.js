@@ -51,6 +51,7 @@
     $('token').value = ''; $('filter').value = '';
     $('refresh').disabled = true; $('disconnect').disabled = true; $('connect').disabled = false;
     $('live-updates').checked = false; $('live-updates').disabled = true;
+    if ($('app-version')) { $('app-version').textContent = ''; $('app-version').hidden = true; }
     $('connection-state').textContent = 'Disconnected'; $('updated').textContent = 'No snapshot loaded';
     render();
   }
@@ -238,6 +239,11 @@
           if (extraData && typeof extraData === 'object') {
             extras = extraData;
             if (typeof extraData.revision === 'number') lastRevision = extraData.revision;
+            if ($('app-version') && typeof extraData.version === 'string') {
+              const rel = typeof extraData.release === 'string' && extraData.release ? ` · ${extraData.release}` : '';
+              $('app-version').textContent = `v${extraData.version}${rel}`;
+              $('app-version').hidden = false;
+            }
           }
         } else {
           extras = null;

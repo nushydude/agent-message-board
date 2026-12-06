@@ -1,6 +1,6 @@
 [project]
 name = "agent-message-board"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local authenticated project message board and stdio MCP bridge"
 requires-python = ">=3.14"
 dependencies = ["mcp>=1,<2", "httpx>=0.28,<1", "pydantic>=2,<3"]
