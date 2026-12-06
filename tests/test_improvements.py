@@ -513,4 +513,89 @@ def test_tray_staged_update_detection_and_backup_switch(tmp_path, monkeypatch):
     assert ctrl.run_doctor()["lock_held"] is False
 
 
+def test_tray_needs_you_notifications_metadata_only(tmp_path):
+    from agent_board.tray import TrayController
+
+    cfg = config()
+    cfg_path = tmp_path / "board.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # Seed a historical waiting_for_owner message BEFORE tray starts — must NOT trigger alert.
+    pre_board = make_board(tmp_path)
+    pre_board.call(
+        "codex",
+        "post_message",
+        {
+            "project": "pilot",
+            "recipient": "owner",
+            "body": "OLD-SECRET-BODY",
+            "kind": "waiting_for_owner",
+            "idempotency_key": "hist-1",
+        },
+    )
+
+    alerts = []
+    got_alert = threading.Event()
+
+    def on_notify(title, text):
+        alerts.append((title, text))
+        if len(alerts) >= 2:
+            got_alert.set()
+
+    ctrl = TrayController(
+        cfg_path, pre_board.path, host="127.0.0.1", port=0, on_notify=on_notify
+    )
+    ok, _ = ctrl.start()
+    assert ok is True
+    try:
+        # Normal message should NOT trigger an alert.
+        ctrl._board.call(
+            "owner",
+            "post_message",
+            {
+                "project": "pilot",
+                "recipient": "codex",
+                "body": "Normal chatter",
+                "kind": "message",
+                "idempotency_key": "norm-1",
+            },
+        )
+        # waiting_for_owner and failed SHOULD trigger metadata-only alerts (never leaking body).
+        ctrl._board.call(
+            "codex",
+            "post_message",
+            {
+                "project": "pilot",
+                "recipient": "owner",
+                "body": "SENSITIVE-BODY-TEXT",
+                "kind": "waiting_for_owner",
+                "idempotency_key": "wait-1",
+            },
+        )
+        ctrl._board.call(
+            "codex",
+            "post_message",
+            {
+                "project": "pilot",
+                "recipient": "owner",
+                "body": "ANOTHER-SECRET-BODY",
+                "kind": "failed",
+                "idempotency_key": "fail-1",
+            },
+        )
+        assert got_alert.wait(5)
+    finally:
+        ctrl.stop()
+
+    assert len(alerts) == 2
+    assert "Action Needed" in alerts[0][0]
+    assert "pilot" in alerts[0][1]
+    assert "Agent Failed" in alerts[1][0]
+    combined = json.dumps(alerts)
+    assert "OLD-SECRET-BODY" not in combined
+    assert "SENSITIVE-BODY-TEXT" not in combined
+    assert "ANOTHER-SECRET-BODY" not in combined
+
+
+
 

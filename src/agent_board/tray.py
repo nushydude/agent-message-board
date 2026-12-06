@@ -121,6 +121,8 @@ class TrayController:
         enable_native_dispatch=False,
         agy_bin=None,
         native_timeout=120,
+        on_notify=None,
+        notifications_enabled=True,
     ):
         self.config_path = Path(config_path)
         self.db_path = Path(db_path)
@@ -129,11 +131,19 @@ class TrayController:
         self.enable_native_dispatch = enable_native_dispatch
         self.agy_bin = agy_bin
         self.native_timeout = native_timeout
+        self.on_notify = on_notify
+        self.notifications_enabled = notifications_enabled
         self._lock = threading.Lock()
         self.state = "stopped"  # running | stopped | error
         self.last_error = None
         self.bound_port = None
         self._ownership = None
+        self._board = None
+        self._server = None
+        self._worker = None
+        self._thread = None
+        self._notify_stop = threading.Event()
+        self._notify_thread = None
         self._server = None
         self._worker = None
         self._thread = None
@@ -182,9 +192,19 @@ class TrayController:
                 )
                 thread.start()
                 self._ownership = ownership
+                self._board = board
                 self._server = server
                 self._worker = worker
                 self._thread = thread
+                self._notify_stop = threading.Event()
+                if self.on_notify is not None:
+                    self._notify_thread = threading.Thread(
+                        target=self._watch_notifications,
+                        args=(board, self._notify_stop),
+                        name="board-tray-notify",
+                        daemon=True,
+                    )
+                    self._notify_thread.start()
                 self.bound_port = server.server_port
                 self.state = "running"
                 self.last_error = None
@@ -204,17 +224,83 @@ class TrayController:
                 self.last_error = str(exc)
                 return False, str(exc)
 
+    def _watch_notifications(self, board, stop_event):
+        """Event-driven metadata-only alerts on waiting_for_owner/failed/delivery transitions."""
+        try:
+            with board.connect() as db:
+                last_msg = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
+                last_evt = db.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM delivery_events"
+                ).fetchone()[0]
+        except Exception:  # noqa: BLE001
+            return
+        last_rev = board.revision
+        while not stop_event.is_set():
+            current_rev = board.wait_revision(last_rev, timeout=1.5)
+            if stop_event.is_set():
+                return
+            if current_rev == last_rev:
+                continue
+            last_rev = current_rev
+            try:
+                with board.connect() as db:
+                    msgs = db.execute(
+                        "SELECT rowid, project, sender, kind FROM messages "
+                        "WHERE rowid > ? ORDER BY rowid",
+                        (last_msg,),
+                    ).fetchall()
+                    evts = db.execute(
+                        "SELECT e.id, d.project, e.state, e.reason "
+                        "FROM delivery_events e JOIN deliveries d ON d.id = e.delivery_id "
+                        "WHERE e.id > ? ORDER BY e.id",
+                        (last_evt,),
+                    ).fetchall()
+            except sqlite3.Error:
+                continue
+            for row in msgs:
+                last_msg = row["rowid"]
+                if self.notifications_enabled and row["kind"] in ("waiting_for_owner", "failed"):
+                    title = (
+                        "Board: Action Needed"
+                        if row["kind"] == "waiting_for_owner"
+                        else "Board: Agent Failed"
+                    )
+                    label = row["kind"].replace("_", " ")
+                    self.on_notify(title, f"{row['project']} · {row['sender']} ({label})")
+            for row in evts:
+                last_evt = row["id"]
+                if (
+                    self.notifications_enabled
+                    and row["state"] in ("completed", "uncertain", "failed")
+                    and row["reason"] != "cancelled_by_owner"
+                ):
+                    self.on_notify(
+                        f"Board: Delivery {row['state']}",
+                        f"{row['project']} · delivery {row['state']}",
+                    )
+
     def stop(self):
         with self._lock:
+            board = self._board
+            notify_stop = self._notify_stop
+            notify_thread = self._notify_thread
             server = self._server
             worker = self._worker
             thread = self._thread
             ownership = self._ownership
+            self._board = None
+            self._notify_thread = None
             self._server = None
             self._worker = None
             self._thread = None
             self._ownership = None
             self.bound_port = None
+            if notify_stop is not None:
+                notify_stop.set()
+            if board is not None:
+                board.bump_revision()
+            if notify_thread is not None:
+                notify_thread.join(5)
             if server is None and worker is None and ownership is None:
                 self.state = "stopped"
                 return True
@@ -333,6 +419,7 @@ ID_DOCTOR = 1006
 ID_FOLDER = 1007
 ID_EXIT = 1008
 ID_UPGRADE = 1009
+ID_TOGGLE_NOTIFY = 1010
 
 
 def _make_colored_icon(rgb_hex):
@@ -620,6 +707,8 @@ def run_tray(
             nid.szInfo = balloon_text[:255]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
+    controller.on_notify = update_tray
+
     def show_menu(hwnd):
         menu = user32.CreatePopupMenu()
         ver_label = f"Agent Message Board v{info['version']} ({info['release']})"
@@ -650,6 +739,12 @@ def run_tray(
         user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Server (Reload Config)")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, ID_DOCTOR, "Run Doctor Diagnostics")
+        user32.AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TOGGLE_NOTIFY,
+            f"Alerts: {'ON' if controller.notifications_enabled else 'OFF'} (Toggle)",
+        )
         user32.AppendMenuW(menu, MF_STRING, ID_FOLDER, "Open Data Folder")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "Exit")
@@ -689,6 +784,10 @@ def run_tray(
             if rep["issues"]:
                 lines.append("Issues: " + "; ".join(rep["issues"]))
             user32.MessageBoxW(hwnd, "\n".join(lines), "Agent Message Board — Doctor", 0x40)
+        elif cmd == ID_TOGGLE_NOTIFY:
+            controller.notifications_enabled = not controller.notifications_enabled
+            state_txt = "enabled" if controller.notifications_enabled else "muted"
+            update_tray("Board Alerts", f"Needs-you notifications {state_txt}.")
         elif cmd == ID_FOLDER:
             target = controller.db_path.resolve().parent.parent
             if not target.exists():
