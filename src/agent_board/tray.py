@@ -341,6 +341,63 @@ class TrayController:
     def staged_update(self):
         return find_staged_update(self.app_root, runtime_version()["release"])
 
+    def toggle_native_dispatch(self):
+        self.enable_native_dispatch = not self.enable_native_dispatch
+        if self.state == "running":
+            return self.restart()
+        return True, self.status_summary()
+
+    def prune_old_releases(self, *, keep=5, delete_failed=True):
+        """Prune old releases beyond keep (and failed ones), gracefully skipping in-use dirs."""
+        root = self.app_root
+        if root is None:
+            return None
+        releases_dir = root / "releases"
+        current_file = root / "current.txt"
+        active = current_file.read_text(encoding="utf-8").strip() if current_file.is_file() else None
+        running_rel = runtime_version()["release"]
+        protected = {r for r in (active, running_rel) if r and r != "dev"}
+        ready = []
+        failed = []
+        for entry in sorted(releases_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            key = _ready_release_key(entry)
+            if key is not None:
+                ready.append((key, entry))
+            else:
+                failed.append(entry)
+        ready.sort(key=lambda item: item[0], reverse=True)
+        kept = [entry.name for _, entry in ready[:keep]]
+        to_remove_ready = [entry for _, entry in ready[keep:] if entry.name not in protected]
+        for prot in protected:
+            if prot not in kept and any(entry.name == prot for _, entry in ready):
+                kept.append(prot)
+        to_remove_failed = [
+            entry for entry in failed if delete_failed and entry.name not in protected
+        ]
+        removed_ready = []
+        removed_failed = []
+        skipped_in_use = []
+        for entry in to_remove_ready:
+            try:
+                shutil.rmtree(entry)
+                removed_ready.append(entry.name)
+            except OSError:
+                skipped_in_use.append(entry.name)
+        for entry in to_remove_failed:
+            try:
+                shutil.rmtree(entry)
+                removed_failed.append(entry.name)
+            except OSError:
+                skipped_in_use.append(entry.name)
+        return {
+            "kept": kept,
+            "removed_ready": removed_ready,
+            "removed_failed": removed_failed,
+            "skipped_in_use": skipped_in_use,
+        }
+
     def upgrade_to(self, target_release, *, relaunch=True):
         """Stop server, take consistent backup, switch current.txt, and optionally relaunch new tray."""
         root = self.app_root
@@ -420,6 +477,8 @@ ID_FOLDER = 1007
 ID_EXIT = 1008
 ID_UPGRADE = 1009
 ID_TOGGLE_NOTIFY = 1010
+ID_PRUNE = 1011
+ID_TOGGLE_NATIVE = 1012
 
 
 def _make_colored_icon(rgb_hex):
@@ -737,6 +796,12 @@ def run_tray(
             menu, MF_STRING | (0 if running else MF_GRAYED), ID_STOP, "Stop Server"
         )
         user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Server (Reload Config)")
+        user32.AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TOGGLE_NATIVE,
+            f"Native Push: {'ON' if controller.enable_native_dispatch else 'OFF'} (Toggle)",
+        )
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, ID_DOCTOR, "Run Doctor Diagnostics")
         user32.AppendMenuW(
@@ -745,6 +810,8 @@ def run_tray(
             ID_TOGGLE_NOTIFY,
             f"Alerts: {'ON' if controller.notifications_enabled else 'OFF'} (Toggle)",
         )
+        if controller.app_root is not None:
+            user32.AppendMenuW(menu, MF_STRING, ID_PRUNE, "Prune Old Releases (Keep 5)")
         user32.AppendMenuW(menu, MF_STRING, ID_FOLDER, "Open Data Folder")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "Exit")
@@ -788,6 +855,28 @@ def run_tray(
             controller.notifications_enabled = not controller.notifications_enabled
             state_txt = "enabled" if controller.notifications_enabled else "muted"
             update_tray("Board Alerts", f"Needs-you notifications {state_txt}.")
+        elif cmd == ID_TOGGLE_NATIVE:
+            ok, msg = controller.toggle_native_dispatch()
+            mode_txt = "ON (plan/sandbox)" if controller.enable_native_dispatch else "OFF"
+            update_tray(
+                f"Native Push {mode_txt}" if ok else "Native Push Toggle Failed",
+                msg if not ok else f"Server running with native push {mode_txt}.",
+            )
+        elif cmd == ID_PRUNE:
+            res = controller.prune_old_releases(keep=5, delete_failed=True)
+            if res is None:
+                user32.MessageBoxW(hwnd, "No managed releases directory found.", "Prune Releases", 0x40)
+            else:
+                lines = [
+                    f"Kept ({len(res['kept'])}): {', '.join(res['kept']) or 'none'}",
+                    f"Removed old ready: {', '.join(res['removed_ready']) or 'none'}",
+                    f"Removed failed: {', '.join(res['removed_failed']) or 'none'}",
+                ]
+                if res["skipped_in_use"]:
+                    lines.append(
+                        f"Skipped (in use by another process): {', '.join(res['skipped_in_use'])}"
+                    )
+                user32.MessageBoxW(hwnd, "\n".join(lines), "Agent Message Board — Prune Releases", 0x40)
         elif cmd == ID_FOLDER:
             target = controller.db_path.resolve().parent.parent
             if not target.exists():
