@@ -28,7 +28,9 @@ jobs:
         run: uv run --locked ruff check src tests deployment
 
       - name: Run core test suite
-        run: uv run --locked pytest tests -q --basetemp .test-scratch/ci
+        run: |
+          New-Item -ItemType Directory -Force .test-scratch | Out-Null
+          uv run --locked pytest tests -q --basetemp .test-scratch/ci
 
       - name: Run deployment unit tests
         run: uv run --locked python -m unittest discover -s deployment -v

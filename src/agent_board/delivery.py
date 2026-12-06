@@ -456,7 +456,8 @@ class DeliveryWorker:
         except DispatchRejected as exc:
             # Only fixed reason codes, never arbitrary adapter output/exception text.
             reason = str(exc)
-            if reason not in {"native_dispatch_disabled", "binding_authority_changed", "workspace_changed",
+            if reason not in {"native_dispatch_disabled", "native_binary_missing",
+                              "binding_authority_changed", "workspace_changed",
                               "unsupported_provider", "fixture_preflight_failed", "sensitive_content"}:
                 reason = "dispatch_rejected"
             with board.connect() as db:

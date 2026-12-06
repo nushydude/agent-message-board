@@ -341,3 +341,124 @@ def test_tray_controller_lifecycle_and_icon(tmp_path):
         user32.DestroyIcon.restype = wintypes.BOOL
         assert user32.DestroyIcon(hicon)
 
+
+def test_agent_can_start_thread_to_owner_while_reader_remains_blocked(tmp_path):
+    board = make_board(tmp_path)
+    proactive = board.call(
+        "codex",
+        "post_message",
+        {
+            "project": "pilot",
+            "recipient": "owner",
+            "body": "Milestone 6 ready for PR authorization",
+            "kind": "waiting_for_owner",
+            "idempotency_key": "agent-to-owner-1",
+        },
+    )
+    assert proactive["sender"] == "codex"
+    assert proactive["recipient"] == "owner"
+    assert proactive["kind"] == "waiting_for_owner"
+
+    owner_reply = board.call(
+        "owner",
+        "post_message",
+        {
+            "project": "pilot",
+            "thread_id": proactive["thread_id"],
+            "reply_to": proactive["id"],
+            "body": "Go ahead and open the PR",
+            "kind": "reply",
+            "idempotency_key": "owner-reply-1",
+        },
+    )
+    assert owner_reply["recipient"] == "codex"
+
+    # Reader still cannot be a thread recipient; self-post still rejected.
+    with pytest.raises(BoardError) as exc:
+        board.call(
+            "codex",
+            "post_message",
+            {
+                "project": "pilot",
+                "recipient": "monitor",
+                "body": "Should fail",
+                "idempotency_key": "to-reader",
+            },
+        )
+    assert exc.value.status == 403
+
+    with pytest.raises(BoardError):
+        board.call(
+            "owner",
+            "post_message",
+            {
+                "project": "pilot",
+                "recipient": "owner",
+                "body": "Self post",
+                "idempotency_key": "self-owner",
+            },
+        )
+
+
+def test_native_antigravity_adapter_opt_in_and_fail_closed(tmp_path):
+    import sys
+
+    from agent_board.antigravity import NativeAntigravityAdapter
+
+    board = make_board(tmp_path)
+    binding = setup_binding(board, tmp_path)
+
+    # Missing binary fails closed before process launch.
+    m_missing = post(board, recipient="codex", body="Check status", idempotency_key="nat-miss")
+    enqueue(board, binding, m_missing)
+    worker = DeliveryWorker(
+        board.deliveries, NativeAntigravityAdapter(binary=str(tmp_path / "missing-agy.exe"))
+    )
+    worker.start()
+    worker.stop(drain=True)
+    jobs = board.call("owner", "list_deliveries", {"project": "pilot"})
+    assert jobs[0]["state"] == "failed"
+    assert jobs[0]["reason"] == "native_binary_missing"
+
+    # Fake agy shim verifying exact safe flags and wrapped JSON completion extraction.
+    observed_file = tmp_path / "observed.json"
+    shim_py = tmp_path / "fake_agy_cli.py"
+    shim_py.write_text(
+        "import json, sys\n"
+        f"open({str(observed_file)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+        "completion = {'summary': 'Milestone 6 ready', 'owner_follow_up': 'Approve PR', 'new_job': None}\n"
+        "print(json.dumps({'result': json.dumps(completion)}))\n",
+        encoding="utf-8",
+    )
+    shim_cmd = tmp_path / "fake_agy.cmd"
+    shim_cmd.write_text(
+        f'@echo off\r\n"{sys.executable}" -I "{shim_py}" %*\r\n', encoding="utf-8"
+    )
+
+    board2 = make_board(tmp_path)
+    m_ok = post(board2, recipient="codex", body="Summarize Milestone 6", idempotency_key="nat-ok")
+    enqueue(board2, binding, m_ok)
+    worker2 = DeliveryWorker(
+        board2.deliveries, NativeAntigravityAdapter(binary=str(shim_cmd), timeout=15)
+    )
+    worker2.start()
+    worker2.stop(drain=True)
+
+    jobs2 = board2.call("owner", "list_deliveries", {"project": "pilot"})
+    ok_job = next(j for j in jobs2 if j["message_id"] == m_ok["id"])
+    assert ok_job["state"] == "completed"
+    assert ok_job["completion"]["summary"] == "Milestone 6 ready"
+    assert ok_job["completion"]["owner_follow_up"] == "Approve PR"
+
+    observed = json.loads(observed_file.read_text(encoding="utf-8"))
+    argv = observed["argv"]
+    assert "--conversation" in argv and "synthetic-exact-ID" in argv
+    assert "--project" in argv and "synthetic-native-project" in argv
+    assert "--mode" in argv and "plan" in argv
+    assert "--sandbox" in argv
+    assert "--disable-slash-commands" in argv
+    assert "--dangerously-skip-permissions" not in argv
+    assert "--continue" not in argv
+    assert "Summarize Milestone 6" in observed["stdin"]
+
+
