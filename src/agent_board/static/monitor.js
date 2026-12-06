@@ -51,6 +51,8 @@
     $('token').value = ''; $('filter').value = '';
     $('refresh').disabled = true; $('disconnect').disabled = true; $('connect').disabled = false;
     $('live-updates').checked = false; $('live-updates').disabled = true;
+    if ($('connect-form')) $('connect-form').hidden = false;
+    if ($('session-bar')) $('session-bar').hidden = true;
     if ($('app-version')) { $('app-version').textContent = ''; $('app-version').hidden = true; }
     $('connection-state').textContent = 'Disconnected'; $('updated').textContent = 'No snapshot loaded';
     render();
@@ -226,7 +228,12 @@
         throw new Error('The monitor snapshot has an unsupported format.');
       }
       snapshot = value;
-      if (resume) {persistent = true; $('connect').disabled = true; $('disconnect').disabled = false;}
+      if (resume) {persistent = true; $('connect').disabled = true; $('disconnect').disabled = false; $('keep-signed-in').checked = true;}
+      if ($('connect-form')) $('connect-form').hidden = true;
+      if ($('session-bar')) {
+        $('session-bar').hidden = false;
+        $('session-mode').textContent = persistent ? '7-day browser session (resumes on reload; service restart signs out)' : 'This tab only (memory)';
+      }
       $('live-updates').disabled = !persistent;
       try {
         const extraResp = await fetch(useSession ? '/browser/extras' : '/api/monitor/extras', {
