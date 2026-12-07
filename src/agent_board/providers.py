@@ -20,7 +20,7 @@ from .antigravity import (
     _WinJobObject,
 )
 
-SUPPORTED_PROVIDERS = frozenset({"antigravity", "codex", "claude"})
+SUPPORTED_PROVIDERS = frozenset({"antigravity", "codex", "claude", "grok-build", "cursor"})
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}")
 
 
@@ -167,14 +167,88 @@ class NativeClaudeAdapter(_BaseCLIAdapter):
         return completion
 
 
+class NativeCursorAgentAdapter(_BaseCLIAdapter):
+    """Opt-in read-only Cursor / Grok Build Agent CLI adapter (--mode plan --sandbox enabled)."""
+
+    default_binary = "cursor-agent"
+
+    def _resolve_binary(self):
+        candidate = (
+            self.binary
+            or shutil.which("cursor-agent")
+            or shutil.which("agent")
+        )
+        if not candidate:
+            raise DispatchRejected("native_binary_missing")
+        path = Path(candidate).resolve()
+        if not path.is_file():
+            raise DispatchRejected("native_binary_missing")
+        return path
+
+    def dispatch(self, binding, message, delivered):
+        binary_path, workspace = self._preflight(binding)
+        args = [
+            str(binary_path),
+            "--resume",
+            binding["native_session_id"],
+            "--mode",
+            "plan",
+            "--sandbox",
+            "enabled",
+            "--workspace",
+            str(workspace),
+            "--print",
+            "--output-format",
+            "json",
+            _build_prompt(message),
+        ]
+        max_bytes = 524288
+        with _WinJobObject() as job, tempfile.TemporaryFile(dir=workspace) as output:
+            process = subprocess.Popen(
+                args,
+                shell=False,
+                cwd=workspace,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+            )
+            job.assign(process)
+            try:
+                process.communicate(timeout=self.timeout + 15)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+            if process.returncode != 0 or output.tell() == 0 or output.tell() > max_bytes:
+                raise ValueError("ambiguous native outcome")
+            output.seek(0)
+            raw = output.read(max_bytes + 1).decode("utf-8")
+        completion = _extract_completion_from_lines(raw)
+        delivered()
+        return completion
+
+
 class MultiProviderAdapter:
     """Routes each delivery strictly to its binding's exact provider; never falls back."""
 
-    def __init__(self, *, timeout=120, agy_bin=None, codex_bin=None, claude_bin=None):
+    def __init__(
+        self,
+        *,
+        timeout=120,
+        agy_bin=None,
+        codex_bin=None,
+        claude_bin=None,
+        cursor_bin=None,
+        grok_build_bin=None,
+    ):
         self.adapters = {
             "antigravity": NativeAntigravityAdapter(binary=agy_bin, timeout=timeout),
             "codex": NativeCodexAdapter(binary=codex_bin, timeout=timeout),
             "claude": NativeClaudeAdapter(binary=claude_bin, timeout=timeout),
+            "cursor": NativeCursorAgentAdapter(binary=cursor_bin, timeout=timeout),
+            "grok-build": NativeCursorAgentAdapter(
+                binary=grok_build_bin or cursor_bin, timeout=timeout
+            ),
         }
 
     def dispatch(self, binding, message, delivered):

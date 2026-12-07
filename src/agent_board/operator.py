@@ -152,3 +152,161 @@ def build_post_args(
     if reply_to:
         args["reply_to"] = reply_to
     return args
+
+
+def _tool_post(url, token, tool, args):
+    with httpx.Client(trust_env=False, timeout=15, follow_redirects=False) as client:
+        response = client.post(
+            f"{url.rstrip('/')}/tools/{tool}",
+            json=args,
+            headers={"Authorization": "Bearer " + token},
+        )
+    payload = response.json()
+    if response.status_code != 200:
+        raise RuntimeError(f"HTTP {response.status_code}: {payload.get('error', 'request failed')}")
+    return payload["result"]
+
+
+def _seed_native_session(provider, workspace, binary=None):
+    """Create one fresh dedicated CLI session in plan/sandbox mode and return its exact ID."""
+    import shutil
+    import subprocess
+
+    prompt = "Initialize dedicated board-managed session. Reply with ONLY the word READY."
+    if provider == "antigravity":
+        exe = binary or shutil.which("agy")
+        if not exe:
+            raise RuntimeError("agy executable not found on PATH; supply --binary or --native-session-id")
+        cmd = [
+            exe,
+            "--new-project",
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--print-timeout",
+            "45s",
+            "--output-format",
+            "json",
+            "--print",
+            prompt,
+        ]
+    elif provider in ("cursor", "grok-build"):
+        exe = binary or shutil.which("cursor-agent") or shutil.which("agent")
+        if not exe:
+            raise RuntimeError(
+                "cursor-agent executable not found on PATH; supply --binary or --native-session-id"
+            )
+        cmd = [
+            exe,
+            "--mode",
+            "plan",
+            "--sandbox",
+            "enabled",
+            "--workspace",
+            str(workspace),
+            "--print",
+            "--output-format",
+            "json",
+            prompt,
+        ]
+    else:
+        raise RuntimeError(
+            f"automatic session seeding is not supported for {provider}; supply --native-session-id"
+        )
+    res = subprocess.run(
+        cmd,
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"failed to seed {provider} CLI session (exit {res.returncode})")
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    for key in ("conversation_id", "session_id", "chat_id", "id"):
+        if isinstance(data, dict) and isinstance(data.get(key), str) and data[key].strip():
+            return data[key].strip()
+    raise RuntimeError(f"could not extract native session ID from {provider} output")
+
+
+def bind_cli_session(
+    *,
+    project,
+    actor,
+    provider,
+    workspace,
+    native_session_id=None,
+    native_project_id=None,
+    label=None,
+    config_path=None,
+    owner_actor="owner",
+    owner_token=None,
+    actor_token=None,
+    board_url=None,
+    binary=None,
+):
+    """Register a dedicated CLI session and approve its immutable delivery binding in one step."""
+    import os
+
+    from .providers import SUPPORTED_PROVIDERS
+
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"unsupported provider: {provider}")
+    ws = Path(workspace)
+    if not ws.is_absolute() or not ws.is_dir():
+        raise ValueError("workspace must be an existing absolute directory")
+    ws = ws.resolve()
+
+    if config_path:
+        cfg = validate_config(json.loads(Path(config_path).read_text(encoding="utf-8")))
+        if owner_token is None:
+            owner_info = cfg["actors"].get(owner_actor)
+            if not owner_info or not owner_info.get("owner"):
+                raise ValueError(f"owner actor {owner_actor!r} not found in config")
+            owner_token = owner_info["token"]
+        if actor_token is None:
+            actor_info = cfg["actors"].get(actor)
+            if not actor_info:
+                raise ValueError(f"actor {actor!r} not found in config")
+            actor_token = actor_info["token"]
+
+    url = board_url or os.environ.get("AGENT_BOARD_URL", "http://127.0.0.1:18765")
+    owner_token = owner_token or os.environ.get("AGENT_BOARD_TOKEN", "")
+    actor_token = actor_token or os.environ.get("AGENT_BOARD_ACTOR_TOKEN", "")
+    if not owner_token or not actor_token:
+        raise ValueError("provide --config or both AGENT_BOARD_TOKEN and AGENT_BOARD_ACTOR_TOKEN")
+
+    session_native_id = native_session_id or _seed_native_session(provider, ws, binary=binary)
+    proj_native_id = native_project_id or project
+
+    reg_args = {
+        "project": project,
+        "provider": provider,
+        "native_session_id": session_native_id,
+        "label": label or f"{provider} board-managed CLI ({project})",
+    }
+    session = _tool_post(url, actor_token, "register_session", reg_args)
+    binding = _tool_post(
+        url,
+        owner_token,
+        "approve_delivery_binding",
+        {
+            "project": project,
+            "actor": actor,
+            "provider": provider,
+            "session_id": session["id"],
+            "native_project_id": proj_native_id,
+            "workspace": str(ws),
+            "closed": True,
+            "board_managed": True,
+        },
+    )
+    return {
+        "project": project,
+        "actor": actor,
+        "provider": provider,
+        "session_id": session["id"],
+        "binding_id": binding["id"],
+        "workspace": str(ws),
+    }

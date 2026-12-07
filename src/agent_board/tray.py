@@ -25,6 +25,40 @@ from .store import Board
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 
 
+class TraySingleInstance:
+    """Named Win32 mutex preventing duplicate tray icons for the same board database."""
+
+    def __init__(self, db_path):
+        digest = hashlib.sha256(str(Path(db_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
+        self.name = f"Local\\AgentMessageBoardTray_{digest}"
+        self._handle = None
+        self._k32 = None
+
+    def acquire(self):
+        if os.name != "nt":
+            return True
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, self.name)
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        self._handle = handle
+        self._k32 = k32
+        return True
+
+    def release(self):
+        if self._handle is not None and self._k32 is not None:
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+
+
 def _ready_release_key(entry):
     manifest = entry / "manifest.json"
     pythonw = entry / "venv" / "Scripts" / "pythonw.exe"
@@ -643,6 +677,10 @@ def run_tray(
     if os.name != "nt":
         raise RuntimeError("system tray is only supported on Windows")
 
+    single = TraySingleInstance(db_path)
+    if not single.acquire():
+        return
+
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -887,10 +925,12 @@ def run_tray(
             if not target:
                 update_tray("Up to Date", "No newer staged release found.")
                 return
+            single.release()
             ok, detail = controller.upgrade_to(target, relaunch=True)
             if ok:
                 user32.DestroyWindow(hwnd)
             else:
+                single.acquire()
                 update_tray("Upgrade Failed", str(detail))
                 user32.MessageBoxW(
                     hwnd,
@@ -959,5 +999,6 @@ def run_tray(
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
         controller.stop()
+        single.release()
         for hicon in icons.values():
             user32.DestroyIcon(hicon)
