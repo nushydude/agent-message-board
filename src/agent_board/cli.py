@@ -30,6 +30,10 @@ def main():
     serve.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
     serve.add_argument("--codex-bin", default=None, help="Explicit path to codex executable")
     serve.add_argument("--claude-bin", default=None, help="Explicit path to claude executable")
+    serve.add_argument("--cursor-bin", default=None, help="Explicit path to cursor-agent executable")
+    serve.add_argument(
+        "--grok-build-bin", default=None, help="Explicit path to grok-build/cursor-agent executable"
+    )
     serve.add_argument("--native-timeout", type=int, default=120)
     tray = commands.add_parser("tray", help="Run Windows system tray host for the board service")
     tray.add_argument("--config", type=Path, required=True)
@@ -44,6 +48,10 @@ def main():
     tray.add_argument("--agy-bin", default=None, help="Explicit path to agy executable")
     tray.add_argument("--codex-bin", default=None, help="Explicit path to codex executable")
     tray.add_argument("--claude-bin", default=None, help="Explicit path to claude executable")
+    tray.add_argument("--cursor-bin", default=None, help="Explicit path to cursor-agent executable")
+    tray.add_argument(
+        "--grok-build-bin", default=None, help="Explicit path to grok-build/cursor-agent executable"
+    )
     tray.add_argument("--native-timeout", type=int, default=120)
     commands.add_parser(
         "mcp", help="Run stdio MCP bridge using AGENT_BOARD_URL and AGENT_BOARD_TOKEN"
@@ -55,6 +63,25 @@ def main():
     diff = commands.add_parser("config-diff", help="Dry-run directory diff against existing DB")
     diff.add_argument("--config", type=Path, required=True)
     diff.add_argument("--db", type=Path, required=True)
+
+    bind = commands.add_parser(
+        "bind-cli",
+        help="Register a dedicated CLI session and approve its delivery binding in one step",
+    )
+    bind.add_argument("--project", required=True)
+    bind.add_argument("--actor", required=True)
+    bind.add_argument(
+        "--provider",
+        required=True,
+        choices=["antigravity", "codex", "claude", "grok-build", "cursor"],
+    )
+    bind.add_argument("--workspace", type=Path, required=True)
+    bind.add_argument("--native-session-id", default=None)
+    bind.add_argument("--native-project-id", default=None)
+    bind.add_argument("--label", default=None)
+    bind.add_argument("--config", type=Path, default=None)
+    bind.add_argument("--url", default=None)
+    bind.add_argument("--binary", default=None)
 
     owner = commands.add_parser(
         "owner", help="Owner loopback CLI helpers (uses AGENT_BOARD_URL and AGENT_BOARD_TOKEN)"
@@ -119,6 +146,22 @@ def main():
         from .operator import config_diff
 
         print(json.dumps(config_diff(args.config, args.db), indent=2, ensure_ascii=False))
+    elif args.command == "bind-cli":
+        from .operator import bind_cli_session
+
+        res = bind_cli_session(
+            project=args.project,
+            actor=args.actor,
+            provider=args.provider,
+            workspace=args.workspace,
+            native_session_id=args.native_session_id,
+            native_project_id=args.native_project_id,
+            label=args.label,
+            config_path=args.config,
+            board_url=args.url,
+            binary=args.binary,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
     elif args.command == "owner":
         from .operator import build_post_args, owner_call
 
@@ -185,6 +228,8 @@ def main():
                     agy_bin=args.agy_bin,
                     codex_bin=args.codex_bin,
                     claude_bin=args.claude_bin,
+                    cursor_bin=args.cursor_bin,
+                    grok_build_bin=args.grok_build_bin,
                     timeout=args.native_timeout,
                 )
                 worker = DeliveryWorker(board.deliveries, adapter, ownership=ownership)

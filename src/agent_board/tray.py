@@ -25,6 +25,40 @@ from .store import Board
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 
 
+class TraySingleInstance:
+    """Named Win32 mutex preventing duplicate tray icons for the same board database."""
+
+    def __init__(self, db_path):
+        digest = hashlib.sha256(str(Path(db_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
+        self.name = f"Local\\AgentMessageBoardTray_{digest}"
+        self._handle = None
+        self._k32 = None
+
+    def acquire(self):
+        if os.name != "nt":
+            return True
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, self.name)
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        self._handle = handle
+        self._k32 = k32
+        return True
+
+    def release(self):
+        if self._handle is not None and self._k32 is not None:
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+
+
 def _ready_release_key(entry):
     manifest = entry / "manifest.json"
     pythonw = entry / "venv" / "Scripts" / "pythonw.exe"
@@ -198,9 +232,17 @@ class TrayController:
                 self._thread = thread
                 self._notify_stop = threading.Event()
                 if self.on_notify is not None:
+                    with board.connect() as db:
+                        init_msg = db.execute(
+                            "SELECT COALESCE(MAX(rowid), 0) FROM messages"
+                        ).fetchone()[0]
+                        init_evt = db.execute(
+                            "SELECT COALESCE(MAX(id), 0) FROM delivery_events"
+                        ).fetchone()[0]
+                    init_rev = board.revision
                     self._notify_thread = threading.Thread(
                         target=self._watch_notifications,
-                        args=(board, self._notify_stop),
+                        args=(board, self._notify_stop, init_msg, init_evt, init_rev),
                         name="board-tray-notify",
                         daemon=True,
                     )
@@ -224,17 +266,8 @@ class TrayController:
                 self.last_error = str(exc)
                 return False, str(exc)
 
-    def _watch_notifications(self, board, stop_event):
+    def _watch_notifications(self, board, stop_event, last_msg, last_evt, last_rev):
         """Event-driven metadata-only alerts on waiting_for_owner/failed/delivery transitions."""
-        try:
-            with board.connect() as db:
-                last_msg = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
-                last_evt = db.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM delivery_events"
-                ).fetchone()[0]
-        except Exception:  # noqa: BLE001
-            return
-        last_rev = board.revision
         while not stop_event.is_set():
             current_rev = board.wait_revision(last_rev, timeout=1.5)
             if stop_event.is_set():
@@ -643,6 +676,10 @@ def run_tray(
     if os.name != "nt":
         raise RuntimeError("system tray is only supported on Windows")
 
+    single = TraySingleInstance(db_path)
+    if not single.acquire():
+        return
+
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -887,10 +924,12 @@ def run_tray(
             if not target:
                 update_tray("Up to Date", "No newer staged release found.")
                 return
+            single.release()
             ok, detail = controller.upgrade_to(target, relaunch=True)
             if ok:
                 user32.DestroyWindow(hwnd)
             else:
+                single.acquire()
                 update_tray("Upgrade Failed", str(detail))
                 user32.MessageBoxW(
                     hwnd,
@@ -959,5 +998,6 @@ def run_tray(
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
         controller.stop()
+        single.release()
         for hicon in icons.values():
             user32.DestroyIcon(hicon)

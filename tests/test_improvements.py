@@ -779,6 +779,85 @@ def test_multi_provider_codex_and_claude_adapters(tmp_path):
     assert "--dangerously-skip-permissions" not in cl_argv
 
 
+def test_grok_build_cursor_bind_cli_and_tray_mutex(tmp_path):
+    import os
+    import sys
+
+    from agent_board.operator import bind_cli_session
+    from agent_board.providers import MultiProviderAdapter
+    from agent_board.tray import TraySingleInstance
+
+    cfg = config()
+    cfg_path = tmp_path / "board.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    board = make_board(tmp_path)
+
+    obs = tmp_path / "obs_grok.json"
+    py_shim = tmp_path / "fake_cursor_agent.py"
+    py_shim.write_text(
+        "import json, sys\n"
+        f"open({str(obs)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:]}}))\n"
+        "c = {'summary': 'Grok Build checked repo', 'owner_follow_up': None, 'new_job': None}\n"
+        "print(json.dumps({'result': json.dumps(c)}))\n",
+        encoding="utf-8",
+    )
+    cmd_shim = tmp_path / "fake_cursor_agent.cmd"
+    cmd_shim.write_text(
+        f'@echo off\r\n"{sys.executable}" -I "{py_shim}" %*\r\n', encoding="utf-8"
+    )
+
+    with running(board) as origin:
+        bound = bind_cli_session(
+            project="pilot",
+            actor="codex",
+            provider="grok-build",
+            workspace=tmp_path,
+            native_session_id="grok-sess-42",
+            config_path=cfg_path,
+            board_url=origin,
+        )
+    assert bound["provider"] == "grok-build"
+    assert bound["binding_id"]
+    assert cfg["actors"]["owner"]["token"] not in json.dumps(bound)
+
+    msg = post(board, recipient="codex", body="Check grok status", idempotency_key="gb-1")
+    board.call(
+        "owner",
+        "enqueue_delivery",
+        {
+            "project": "pilot",
+            "actor": "codex",
+            "provider": "grok-build",
+            "binding_id": bound["binding_id"],
+            "message_id": msg["id"],
+        },
+    )
+    adapter = MultiProviderAdapter(grok_build_bin=str(cmd_shim), timeout=15)
+    worker = DeliveryWorker(board.deliveries, adapter)
+    worker.start()
+    worker.stop(drain=True)
+
+    jobs = board.call("owner", "list_deliveries", {"project": "pilot"})
+    assert jobs[0]["state"] == "completed"
+    assert jobs[0]["completion"]["summary"] == "Grok Build checked repo"
+
+    argv = json.loads(obs.read_text(encoding="utf-8"))["argv"]
+    assert "--resume" in argv and "grok-sess-42" in argv
+    assert "--mode" in argv and "plan" in argv
+    assert "--sandbox" in argv and "enabled" in argv
+    assert "--force" not in argv and "--yolo" not in argv
+
+    if os.name == "nt":
+        m1 = TraySingleInstance(tmp_path / "board.sqlite3")
+        m2 = TraySingleInstance(tmp_path / "board.sqlite3")
+        assert m1.acquire() is True
+        assert m2.acquire() is False
+        m1.release()
+        assert m2.acquire() is True
+        m2.release()
+
+
+
 
 
 
