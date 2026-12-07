@@ -232,9 +232,17 @@ class TrayController:
                 self._thread = thread
                 self._notify_stop = threading.Event()
                 if self.on_notify is not None:
+                    with board.connect() as db:
+                        init_msg = db.execute(
+                            "SELECT COALESCE(MAX(rowid), 0) FROM messages"
+                        ).fetchone()[0]
+                        init_evt = db.execute(
+                            "SELECT COALESCE(MAX(id), 0) FROM delivery_events"
+                        ).fetchone()[0]
+                    init_rev = board.revision
                     self._notify_thread = threading.Thread(
                         target=self._watch_notifications,
-                        args=(board, self._notify_stop),
+                        args=(board, self._notify_stop, init_msg, init_evt, init_rev),
                         name="board-tray-notify",
                         daemon=True,
                     )
@@ -258,17 +266,8 @@ class TrayController:
                 self.last_error = str(exc)
                 return False, str(exc)
 
-    def _watch_notifications(self, board, stop_event):
+    def _watch_notifications(self, board, stop_event, last_msg, last_evt, last_rev):
         """Event-driven metadata-only alerts on waiting_for_owner/failed/delivery transitions."""
-        try:
-            with board.connect() as db:
-                last_msg = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
-                last_evt = db.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM delivery_events"
-                ).fetchone()[0]
-        except Exception:  # noqa: BLE001
-            return
-        last_rev = board.revision
         while not stop_event.is_set():
             current_rev = board.wait_revision(last_rev, timeout=1.5)
             if stop_event.is_set():
