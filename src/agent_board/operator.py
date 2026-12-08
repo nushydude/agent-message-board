@@ -191,24 +191,17 @@ def _seed_native_session(provider, workspace, binary=None):
             prompt,
         ]
     elif provider in ("cursor", "grok-build"):
+        import os
+
         exe = binary or shutil.which("cursor-agent") or shutil.which("agent")
         if not exe:
             raise RuntimeError(
                 "cursor-agent executable not found on PATH; supply --binary or --native-session-id"
             )
-        cmd = [
-            exe,
-            "--mode",
-            "plan",
-            "--sandbox",
-            "enabled",
-            "--workspace",
-            str(workspace),
-            "--print",
-            "--output-format",
-            "json",
-            prompt,
-        ]
+        cmd = [exe, "--trust", "--mode", "plan"]
+        if os.name != "nt":
+            cmd.extend(["--sandbox", "enabled"])
+        cmd.extend(["--workspace", str(workspace), "--print", "--output-format", "json", prompt])
     else:
         raise RuntimeError(
             f"automatic session seeding is not supported for {provider}; supply --native-session-id"
@@ -222,7 +215,12 @@ def _seed_native_session(provider, workspace, binary=None):
         check=False,
     )
     if res.returncode != 0 or not res.stdout.strip():
-        raise RuntimeError(f"failed to seed {provider} CLI session (exit {res.returncode})")
+        detail = next(
+            (line.strip() for line in (res.stderr or "").splitlines() if line.strip()),
+            "",
+        )
+        suffix = f": {detail[:200]}" if detail else ""
+        raise RuntimeError(f"failed to seed {provider} CLI session (exit {res.returncode}){suffix}")
     data = json.loads(res.stdout.strip().splitlines()[-1])
     for key in ("conversation_id", "session_id", "chat_id", "id"):
         if isinstance(data, dict) and isinstance(data.get(key), str) and data[key].strip():

@@ -6,6 +6,7 @@ process-tree cleanup on timeout. None are enabled by default.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -191,17 +192,22 @@ class NativeCursorAgentAdapter(_BaseCLIAdapter):
             str(binary_path),
             "--resume",
             binding["native_session_id"],
+            "--trust",
             "--mode",
             "plan",
-            "--sandbox",
-            "enabled",
-            "--workspace",
-            str(workspace),
-            "--print",
-            "--output-format",
-            "json",
-            _build_prompt(message),
         ]
+        if os.name != "nt":
+            args.extend(["--sandbox", "enabled"])
+        args.extend(
+            [
+                "--workspace",
+                str(workspace),
+                "--print",
+                "--output-format",
+                "json",
+                _build_prompt(message),
+            ]
+        )
         max_bytes = 524288
         with _WinJobObject() as job, tempfile.TemporaryFile(dir=workspace) as output:
             process = subprocess.Popen(
