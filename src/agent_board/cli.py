@@ -53,8 +53,13 @@ def main():
         "--grok-build-bin", default=None, help="Explicit path to grok-build/cursor-agent executable"
     )
     tray.add_argument("--native-timeout", type=int, default=120)
-    commands.add_parser(
+    mcp_parser = commands.add_parser(
         "mcp", help="Run stdio MCP bridge using AGENT_BOARD_URL and AGENT_BOARD_TOKEN"
+    )
+    mcp_parser.add_argument(
+        "--owner",
+        action="store_true",
+        help="Also expose owner-only delivery tools (for owner front-door clients like Hermes)",
     )
     doc = commands.add_parser("doctor", help="Run read-only diagnostics on config and database")
     doc.add_argument("--config", type=Path, required=True)
@@ -120,7 +125,7 @@ def main():
     if args.command == "mcp":
         from .bridge import run_bridge
 
-        asyncio.run(run_bridge())
+        asyncio.run(run_bridge(owner_mode=args.owner))
     elif args.command == "tray":
         from .tray import run_tray
 

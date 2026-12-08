@@ -23,6 +23,25 @@ DESCRIPTIONS = {
     "list_sessions": "List project session metadata. Native IDs opt-in and restricted to own or owner.",
 }
 
+OWNER_DESCRIPTIONS = {
+    "list_bindings": "Owner-only: list approved delivery bindings (binding_id, actor, provider) for a project.",
+    "enqueue_delivery": "Owner-only: enqueue an explicit owner message to an approved delivery binding to wake that session.",
+    "list_deliveries": "Owner-only: list delivery jobs and completion summaries for a project.",
+    "delivery_health": "Owner-only: inspect delivery worker status, queued count, and fenced bindings.",
+    "get_delivery_events": "Owner-only: inspect the ordered audit trail for a delivery job.",
+    "cancel_delivery": "Owner-only: cancel a queued delivery before dispatch.",
+    "reconcile_delivery": "Owner-only: record an audited resolution for an uncertain delivery to unfence its binding.",
+}
+
+
+def bridge_tool_specs(owner_mode=False):
+    if not owner_mode:
+        return dict(SPECS), dict(DESCRIPTIONS)
+    from .delivery import OWNER_SPECS
+
+    owner_subset = {k: OWNER_SPECS[k] for k in OWNER_DESCRIPTIONS if k in OWNER_SPECS}
+    return SPECS | owner_subset, DESCRIPTIONS | OWNER_DESCRIPTIONS
+
 
 def bridge_settings():
     url = os.environ.get("AGENT_BOARD_URL", "http://127.0.0.1:8765")
@@ -46,14 +65,15 @@ def bridge_settings():
     return url.rstrip("/"), token
 
 
-async def run_bridge():
+async def run_bridge(owner_mode=False):
     url, token = bridge_settings()
     server = Server("agent-message-board")
+    active_specs, active_descriptions = bridge_tool_specs(owner_mode=owner_mode)
 
     @server.list_tools()
     async def list_tools():
         tools = []
-        for name, (required, optional) in SPECS.items():
+        for name, (required, optional) in active_specs.items():
             properties = {}
             for key, limit in (required | optional).items():
                 if limit == "boolean":
@@ -65,7 +85,7 @@ async def run_bridge():
             tools.append(
                 types.Tool(
                     name=name,
-                    description=DESCRIPTIONS[name],
+                    description=active_descriptions[name],
                     inputSchema={
                         "type": "object",
                         "properties": properties,
