@@ -15,6 +15,7 @@ OWNER_SPECS = {
     "enqueue_delivery": ({"project": 80, "actor": 80, "provider": 80,
         "binding_id": 80, "message_id": 80}, {}),
     "list_deliveries": ({"project": 80}, {}),
+    "list_bindings": ({"project": 80}, {}),
     "get_delivery_events": ({"project": 80, "delivery_id": 80}, {}),
     "cancel_delivery": ({"project": 80, "delivery_id": 80}, {"reason": 200}),
     "reconcile_delivery": (
@@ -134,6 +135,26 @@ class DeliveryQueue:
                 return results
             if tool == "delivery_health":
                 return self.worker_health_snapshot(db, {project["slug"]})
+            if tool == "list_bindings":
+                return [
+                    {
+                        "id": row["id"],
+                        "session_id": row["session_id"],
+                        "project": row["project"],
+                        "actor": row["actor"],
+                        "provider": row["provider"],
+                        "label": row["label"],
+                        "approved_by": row["approved_by"],
+                        "approved_at": row["approved_at"],
+                    }
+                    for row in db.execute(
+                        "SELECT b.id, b.session_id, b.project, b.actor, b.provider, "
+                        "s.label, b.approved_by, b.approved_at "
+                        "FROM delivery_bindings b JOIN sessions s ON s.id = b.session_id "
+                        "WHERE b.project = ? ORDER BY b.rowid",
+                        (project["slug"],),
+                    )
+                ]
             if tool == "get_delivery_events":
                 row = db.execute(
                     "SELECT * FROM deliveries WHERE id=? AND project=?",

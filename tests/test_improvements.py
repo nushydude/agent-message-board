@@ -859,6 +859,47 @@ def test_grok_build_cursor_bind_cli_and_tray_mutex(tmp_path):
         m2.release()
 
 
+def test_list_bindings_and_owner_mcp_mode(tmp_path):
+    from agent_board.bridge import bridge_tool_specs
+
+    board = make_board(tmp_path)
+    binding = setup_binding(board, tmp_path)
+
+    # Non-owner is denied list_bindings.
+    with pytest.raises(BoardError) as exc:
+        board.call("codex", "list_bindings", {"project": "pilot"})
+    assert exc.value.status == 403
+
+    bindings = board.call("owner", "list_bindings", {"project": "pilot"})
+    assert len(bindings) == 1
+    assert bindings[0]["id"] == binding["id"]
+    assert bindings[0]["actor"] == "codex"
+    assert bindings[0]["provider"] == "antigravity"
+    dumped = json.dumps(bindings)
+    assert "synthetic-exact-ID" not in dumped
+    assert "synthetic-native-project" not in dumped
+    assert str(tmp_path) not in dumped
+
+    agent_specs, _ = bridge_tool_specs(owner_mode=False)
+    assert "enqueue_delivery" not in agent_specs
+    assert "list_bindings" not in agent_specs
+
+    owner_specs, owner_descs = bridge_tool_specs(owner_mode=True)
+    for expected in (
+        "list_bindings",
+        "enqueue_delivery",
+        "list_deliveries",
+        "delivery_health",
+        "get_delivery_events",
+        "cancel_delivery",
+        "reconcile_delivery",
+    ):
+        assert expected in owner_specs
+        assert expected in owner_descs
+    assert "approve_delivery_binding" not in owner_specs
+
+
+
 
 
 
