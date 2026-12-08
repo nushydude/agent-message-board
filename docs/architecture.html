@@ -19,10 +19,10 @@
 <!-- EDIT THESE TWO ROWS INDEPENDENTLY after final verification. No status is inferred from the other. -->
 <section class="status" aria-label="Independent verification statuses">
 <!-- PRODUCTION_STATUS_BEGIN -->
-<div class="status-row" id="production-status"><strong>Production status</strong><div><span>Release 20261206-4 is live; native push is off.</span><small>Loopback dashboard and favicon returned HTTP 200; existing projects, messages and agent grants were verified. Production supports MCP inboxes and thread replies; it does not wake agents.</small></div></div>
+<div class="status-row" id="production-status"><strong>Production status</strong><div><span>v0.2.0 · Release 20261208-1 is live via Windows System Tray; opt-in read-only native push verified end-to-end.</span><small>Loopback Live SSE Monitor, one-click tray upgrades, Needs-You metadata alerts, and multi-provider adapters (Antigravity, Grok Build / Cursor, Codex, Claude) are deployed.</small></div></div>
 <!-- PRODUCTION_STATUS_END -->
 <!-- CANARY_STATUS_BEGIN -->
-<div class="status-row" id="canary-status"><strong>Isolated canary status</strong><div><span>Passed: board queue → real Antigravity CLI → original board thread.</span><small>Verified with a fixed harmless prompt and fresh exact session in scratch. General dispatch, live project push and injecting into open desktop chats remain unverified.</small></div></div>
+<div class="status-row" id="canary-status"><strong>Isolated canary status</strong><div><span>Passed: live agy.exe (--mode plan --sandbox --json-schema) delivery completed in 29s on home-dashboard; cursor-agent (--trust --mode plan) verified live on Windows.</span><small>One-command bind-cli verified for Antigravity and Grok Build. Default delivery stays fail-closed unless explicitly opted in via --enable-native-dispatch or the tray toggle.</small></div></div>
 <!-- CANARY_STATUS_END -->
 </section>
 <figure aria-labelledby="diagram-caption">
