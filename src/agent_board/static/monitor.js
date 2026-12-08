@@ -4,6 +4,8 @@
   const $ = (id) => document.getElementById(id);
   let token = '', snapshot = null, extras = null, project = null, thread = null, pending = null;
   let persistent = false, stream = null, lastRevision = null;
+  let statusFilter = 'all', newestFirst = false, sortAlertsFirst = true;
+
   const text = (value, fallback = '') => typeof value === 'string' ? value : fallback;
   function node(tag, value, className) {
     const result = document.createElement(tag);
@@ -15,13 +17,59 @@
     if (!value || !Number.isFinite(Date.parse(value))) return 'Time unavailable';
     return new Date(value).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
   }
+  function relativeTime(value) {
+    const ts = Date.parse(value || '');
+    if (!Number.isFinite(ts)) return 'Time unavailable';
+    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    if (diff < 7 * 86400) return `${Math.floor(diff / 86400)}d ago`;
+    return date(value);
+  }
   function notice(message, error = false) {
     $('notice').textContent = message;
     $('notice').className = error ? 'error' : '';
   }
   function empty(target, message) { target.replaceChildren(node('p', message, 'empty')); }
   function messages(item) { return Array.isArray(item.messages) ? item.messages : []; }
+  function messageKind(msg) { return msg?.id ? extras?.message_kinds?.[msg.id] : undefined; }
+  function threadLastTime(item) {
+    const last = messages(item).at(-1);
+    const ts = Date.parse(last?.created_at || '');
+    return Number.isFinite(ts) ? ts : 0;
+  }
+  function threadState(item) {
+    const list = messages(item);
+    const last = list.at(-1);
+    const lastKind = messageKind(last);
+    const queued = list.filter(m => m.status === 'queued' && !m.acknowledged_at).length;
+    return {
+      needsOwner: lastKind === 'waiting_for_owner',
+      failed: lastKind === 'failed',
+      answered: lastKind === 'answered',
+      queued,
+      lastKind,
+      lastTime: threadLastTime(item),
+    };
+  }
+  function projectStats(slug) {
+    const pThreads = (snapshot?.threads || []).filter(t => t.project === slug);
+    let needsOwner = 0, failed = 0, queued = 0, latestTime = 0, firstAlertThread = null;
+    for (const t of pThreads) {
+      const st = threadState(t);
+      if (st.needsOwner) { needsOwner++; if (!firstAlertThread) firstAlertThread = t.id; }
+      if (st.failed) { failed++; if (!firstAlertThread) firstAlertThread = t.id; }
+      queued += st.queued;
+      if (st.lastTime > latestTime) latestTime = st.lastTime;
+    }
+    const pDeliveries = (extras?.deliveries || []).filter(d => d.project === slug);
+    const uncertain = pDeliveries.filter(d => d.state === 'uncertain').length;
+    const activeDeliveries = pDeliveries.filter(d => d.state === 'queued' || d.state === 'delivered').length;
+    return {threads: pThreads.length, needsOwner, failed, queued, uncertain, activeDeliveries, latestTime, firstAlertThread};
+  }
   function projectThreads() { return snapshot ? snapshot.threads.filter(t => t.project === project) : []; }
+
   function stopStream() {
     if (stream) { stream.close(); stream = null; }
   }
@@ -53,20 +101,99 @@
     $('live-updates').checked = false; $('live-updates').disabled = true;
     if ($('connect-form')) $('connect-form').hidden = false;
     if ($('session-bar')) $('session-bar').hidden = true;
+    if ($('attention-bar')) $('attention-bar').hidden = true;
     if ($('app-version')) { $('app-version').textContent = ''; $('app-version').hidden = true; }
     $('connection-state').textContent = 'Disconnected'; $('updated').textContent = 'No snapshot loaded';
     render();
   }
+  function scrollToLatest(highlight = false) {
+    const box = $('messages');
+    const items = box.querySelectorAll('article.message');
+    if (!items.length) return;
+    const target = newestFirst ? items[0] : items[items.length - 1];
+    target.scrollIntoView({behavior: 'smooth', block: 'end'});
+    if (highlight) {
+      target.classList.add('flash');
+      setTimeout(() => target.classList.remove('flash'), 1200);
+    }
+  }
+  function renderAttentionBar() {
+    const bar = $('attention-bar');
+    if (!bar) return;
+    bar.replaceChildren();
+    if (!snapshot) { bar.hidden = true; return; }
+    const alerts = [];
+    let totalNeeds = 0, totalFailed = 0, totalUncertain = 0;
+    for (const p of snapshot.projects) {
+      const st = projectStats(p.slug);
+      totalNeeds += st.needsOwner;
+      totalFailed += st.failed;
+      totalUncertain += st.uncertain;
+      if (st.needsOwner || st.failed || st.uncertain) {
+        alerts.push({project: p, stats: st});
+      }
+    }
+    if (!alerts.length) { bar.hidden = true; return; }
+    const summary = node('div', undefined, 'attention-summary');
+    const parts = [];
+    if (totalNeeds) parts.push(`${totalNeeds} waiting for owner`);
+    if (totalFailed) parts.push(`${totalFailed} failed`);
+    if (totalUncertain) parts.push(`${totalUncertain} uncertain delivery`);
+    summary.append(node('span', `Pending alerts: ${parts.join(' · ')}`));
+    const jumps = node('div', undefined, 'attention-jumps');
+    for (const {project: p, stats: st} of alerts) {
+      const count = st.needsOwner + st.failed + st.uncertain;
+      const btn = node('button', `${text(p.name, p.slug)} (${count})`, `jump-pill${(st.failed || st.uncertain) ? ' danger' : ''}`);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        project = p.slug;
+        thread = st.firstAlertThread || null;
+        $('filter').value = '';
+        render();
+        if (thread) scrollToLatest(true);
+      });
+      jumps.append(btn);
+    }
+    bar.append(summary, jumps);
+    bar.hidden = false;
+  }
   function render() {
-    const projects = snapshot?.projects || [];
+    renderAttentionBar();
+    const rawProjects = snapshot?.projects || [];
+    const projects = [...rawProjects];
+    if (sortAlertsFirst) {
+      projects.sort((a, b) => {
+        const sa = projectStats(a.slug), sb = projectStats(b.slug);
+        const pa = (sa.needsOwner + sa.failed + sa.uncertain) * 1000 + (sa.queued > 0 ? 10 : 0);
+        const pb = (sb.needsOwner + sb.failed + sb.uncertain) * 1000 + (sb.queued > 0 ? 10 : 0);
+        if (pb !== pa) return pb - pa;
+        if (sb.latestTime !== sa.latestTime) return sb.latestTime - sa.latestTime;
+        return text(a.name, a.slug).localeCompare(text(b.name, b.slug));
+      });
+    }
     $('project-count').textContent = projects.length;
     $('projects').replaceChildren();
     if (!projects.length) empty($('projects'), snapshot ? 'No accessible projects.' : 'No projects loaded.');
     for (const item of projects) {
+      const st = projectStats(item.slug);
       const button = node('button'); button.type = 'button';
       button.setAttribute('aria-label', text(item.name, item.slug));
       button.setAttribute('aria-current', String(item.slug === project));
-      button.append(node('strong', text(item.name, item.slug)), node('small', `Default agent · ${text(item.default_agent, 'Unassigned')}`));
+      if (st.failed || st.uncertain) button.classList.add('has-danger');
+      else if (st.needsOwner) button.classList.add('has-alert');
+      const row = node('div', undefined, 'proj-row');
+      row.append(node('strong', text(item.name, item.slug)));
+      if (st.threads) row.append(node('span', String(st.threads), 'count'));
+      button.append(row, node('small', `Default · ${text(item.default_agent, 'Unassigned')}`));
+      if (st.needsOwner || st.failed || st.uncertain || st.queued || st.activeDeliveries) {
+        const badges = node('div', undefined, 'proj-badges');
+        if (st.needsOwner) badges.append(node('span', `Needs owner (${st.needsOwner})`, 'badge wait'));
+        if (st.failed) badges.append(node('span', `Failed (${st.failed})`, 'badge danger'));
+        if (st.uncertain) badges.append(node('span', `Uncertain (${st.uncertain})`, 'badge danger'));
+        if (st.queued) badges.append(node('span', `${st.queued} queued`, 'badge'));
+        if (st.activeDeliveries) badges.append(node('span', `${st.activeDeliveries} running`, 'badge info'));
+        button.append(badges);
+      }
       button.addEventListener('click', () => {
         project = item.slug; thread = null; $('filter').value = ''; render();
       });
@@ -74,6 +201,7 @@
     }
     $('sessions').replaceChildren();
     const sessions = (snapshot?.sessions || []).filter(s => s.project === project);
+    if ($('session-count')) $('session-count').textContent = sessions.length;
     if (!sessions.length) empty($('sessions'), project ? 'No registered sessions.' : 'Select a project.');
     for (const session of sessions) {
       const card = node('div', undefined, 'session');
@@ -113,7 +241,9 @@
       const head = node('div', undefined, 'badges');
       head.append(node('span', item.state, `badge ${stateClass}`));
       if (item.reason) head.append(node('span', item.reason, 'badge'));
-      card.append(head, node('small', `Updated ${date(item.updated_at)} · ${item.event_count || 0} events`));
+      const timeNode = node('small', `Updated ${relativeTime(item.updated_at)} · ${item.event_count || 0} events`);
+      timeNode.title = date(item.updated_at);
+      card.append(head, timeNode);
       if (item.completion && typeof item.completion === 'object') {
         const box = node('div', undefined, 'delivery-summary');
         box.append(node('strong', text(item.completion.summary)));
@@ -125,26 +255,50 @@
     }
   }
   function renderThreads() {
-    const all = projectThreads();
+    const all = [...projectThreads()].sort((a, b) => {
+      const sa = threadState(a), sb = threadState(b);
+      const pa = (sa.needsOwner || sa.failed) ? 1 : 0;
+      const pb = (sb.needsOwner || sb.failed) ? 1 : 0;
+      if (pb !== pa) return pb - pa;
+      return sb.lastTime - sa.lastTime;
+    });
     const query = $('filter').value.toLocaleLowerCase();
-    const visible = all.filter(t => `${text(t.assigned_agent)} ${messages(t).map(m => text(m.body)).join(' ')}`.toLocaleLowerCase().includes(query));
-    $('thread-count').textContent = query ? `${visible.length} / ${all.length}` : all.length;
+    const visible = all.filter(t => {
+      const st = threadState(t);
+      if (statusFilter === 'attention' && !st.needsOwner && !st.failed) return false;
+      if (statusFilter === 'queued' && st.queued === 0) return false;
+      if (statusFilter === 'answered' && !st.answered) return false;
+      return `${text(t.assigned_agent)} ${messages(t).map(m => text(m.body)).join(' ')}`.toLocaleLowerCase().includes(query);
+    });
+    $('thread-count').textContent = (query || statusFilter !== 'all') ? `${visible.length} / ${all.length}` : all.length;
     $('threads').replaceChildren();
-    if (!visible.length) empty($('threads'), query ? 'No matching threads.' : project ? 'No threads in this project.' : 'Select a project to see its threads.');
+    if (!visible.length) empty($('threads'), (query || statusFilter !== 'all') ? 'No matching threads.' : project ? 'No threads in this project.' : 'Select a project to see its threads.');
     for (const item of visible) {
       const list = messages(item), first = list[0], last = list.at(-1);
       const replies = list.filter(m => m.reply_to && list.some(other => other.id === m.reply_to)).length;
-      const queued = list.filter(m => m.status === 'queued' && !m.acknowledged_at).length;
-      const lastKind = extras?.message_kinds?.[last?.id];
+      const st = threadState(item);
       const button = node('button', undefined, 'thread'); button.type = 'button';
       button.setAttribute('aria-current', String(item.id === thread));
-      const metaLine = `${list.length} messages · ${queued} queued · ${replies} linked ${replies === 1 ? 'reply' : 'replies'}`;
-      button.append(node('strong', text(first?.body, 'Empty thread').slice(0, 180)),
-        node('small', `Assigned · ${text(item.assigned_agent, 'Unassigned')}${lastKind === 'waiting_for_owner' ? ' · Needs owner' : ''}`),
+      if (st.failed) button.classList.add('is-failed');
+      else if (st.needsOwner) button.classList.add('needs-owner');
+      const metaLine = `${list.length} messages · ${st.queued} queued · ${replies} linked ${replies === 1 ? 'reply' : 'replies'}`;
+      const foot = node('div', undefined, 'thread-foot');
+      const timeEl = node('small', relativeTime(last?.created_at));
+      timeEl.title = date(last?.created_at);
+      foot.append(timeEl);
+      if (st.needsOwner) foot.append(node('span', 'Needs owner', 'badge wait'));
+      else if (st.failed) foot.append(node('span', 'Failed', 'badge danger'));
+      else if (st.answered) foot.append(node('span', 'Answered', 'badge good'));
+      button.append(
+        node('strong', text(first?.body, 'Empty thread').slice(0, 180)),
+        node('small', `Assigned · ${text(item.assigned_agent, 'Unassigned')}`),
         node('div', metaLine, 'preview'),
-        node('small', date(last?.created_at)));
+        foot
+      );
       button.addEventListener('click', () => {
-        thread = item.id; renderThreads(); renderConversation(); $('conversation-title').focus();
+        thread = item.id; renderThreads(); renderConversation();
+        scrollToLatest(false);
+        $('conversation-title').focus();
       });
       $('threads').append(button);
     }
@@ -153,19 +307,28 @@
     const item = projectThreads().find(t => t.id === thread);
     $('conversation-title').textContent = 'Conversation'; $('thread-meta').replaceChildren();
     $('messages').replaceChildren();
+    const hasThread = Boolean(item);
+    $('jump-latest').disabled = !hasThread;
+    $('toggle-order').disabled = !hasThread;
+    $('copy-thread').disabled = !hasThread;
     if (!item) {
       empty($('messages'), 'Select a thread to read its messages.'); return;
     }
     const list = messages(item);
-    $('thread-meta').append(node('p', `Assigned to ${text(item.assigned_agent, 'Unassigned')} · ${list.length} messages`));
+    const ordered = newestFirst ? [...list].reverse() : list;
+    $('thread-meta').append(
+      node('span', `Assigned to ${text(item.assigned_agent, 'Unassigned')} · ${list.length} messages`),
+      node('span', `Thread ${item.id.slice(0, 8)}…`)
+    );
     if (!list.length) empty($('messages'), 'This thread has no messages.');
-    for (const message of list) {
+    for (const message of ordered) {
       const article = node('article', undefined, 'message');
       if (message.id) article.dataset.messageId = message.id;
       const heading = node('div', undefined, 'message-head');
-      heading.append(node('strong', `${text(message.sender, 'Unknown sender')} → ${text(message.recipient, 'Unknown recipient')}`), node('span', date(message.created_at)));
+      const when = node('span', `${relativeTime(message.created_at)} · ${date(message.created_at)}`);
+      heading.append(node('strong', `${text(message.sender, 'Unknown sender')} → ${text(message.recipient, 'Unknown recipient')}`), when);
       const badges = node('div', undefined, 'badges');
-      const kind = extras?.message_kinds?.[message.id];
+      const kind = messageKind(message);
       if (kind && kind !== 'message' && kind !== 'reply') {
         const kindClass = kind === 'answered' ? 'good' : kind === 'failed' ? 'danger' : 'wait';
         badges.append(node('span', kind.replaceAll('_', ' '), `badge ${kindClass}`));
@@ -324,7 +487,6 @@
         notice(text(error.message, 'Sign in failed. Please retry.'), true); return;
       } finally {clearTimeout(timeout);}
     } else {
-      // A failed resume can leave a valid HttpOnly cookie we cannot inspect.
       if (!await revokeSession()) return;
       token = entered;
     }
@@ -346,6 +508,36 @@
     $('connect').disabled = false;
     notice('Disconnected. Token and snapshot cleared from this page.'); $('token').focus();
   });
+  $('sort-projects').addEventListener('click', () => {
+    sortAlertsFirst = !sortAlertsFirst;
+    $('sort-projects').textContent = sortAlertsFirst ? 'Alerts first' : 'A–Z';
+    render();
+  });
+  $('jump-latest').addEventListener('click', () => scrollToLatest(true));
+  $('toggle-order').addEventListener('click', () => {
+    newestFirst = !newestFirst;
+    $('toggle-order').textContent = newestFirst ? 'Newest first' : 'Oldest first';
+    $('toggle-order').setAttribute('aria-pressed', String(newestFirst));
+    renderConversation();
+  });
+  $('copy-thread').addEventListener('click', async () => {
+    if (!thread) return;
+    try {
+      await navigator.clipboard.writeText(thread);
+      notice(`Copied thread ID ${thread}`);
+    } catch {
+      notice(`Thread ID: ${thread}`);
+    }
+  });
+  for (const chip of document.querySelectorAll('#status-chips .chip')) {
+    chip.addEventListener('click', () => {
+      statusFilter = chip.dataset.status || 'all';
+      for (const other of document.querySelectorAll('#status-chips .chip')) {
+        other.setAttribute('aria-pressed', String(other === chip));
+      }
+      renderThreads();
+    });
+  }
   $('filter').addEventListener('input', renderThreads);
   window.addEventListener('pagehide', reset);
   load(true);
