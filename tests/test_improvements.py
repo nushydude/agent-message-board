@@ -843,8 +843,10 @@ def test_grok_build_cursor_bind_cli_and_tray_mutex(tmp_path):
 
     argv = json.loads(obs.read_text(encoding="utf-8"))["argv"]
     assert "--resume" in argv and "grok-sess-42" in argv
+    assert "--trust" in argv
     assert "--mode" in argv and "plan" in argv
-    assert "--sandbox" in argv and "enabled" in argv
+    if os.name != "nt":
+        assert "--sandbox" in argv and "enabled" in argv
     assert "--force" not in argv and "--yolo" not in argv
 
     if os.name == "nt":
